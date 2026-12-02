@@ -1,5 +1,30 @@
 # Versions
 
+<a id="v0-12-0"></a>
+
+## v0.12.0 — 2026-12-02
+
+Changements depuis **v0.11.0** (`6400ede`).
+
+### Émulation et périphériques
+
+- ROSC et XOSC virtuels sur RP2040 et RP2350, avec délai de stabilisation du quartz et sélection et division de `clk_ref` dans `CLOCKS`.
+- `WATCHDOG.TICK` sur RP2040 et six générateurs indépendants dans `TICKS` sur RP2350. Les compteurs, diviseurs et états sont visibles dans l’inspecteur. Les ticks alimentent les timers et la source externe de SysTick.
+- Entrée et retour des exceptions de `TIMER0`, `TIMER1` et SysTick sur Cortex-M33, avec cadre MSP/PSP et priorités fixes. Les PLL et le démarrage complet du Pico SDK restent hors couverture. [Configuration des timers](BOOT_AND_PERIPHERALS.md#activer-un-timer-sur-pico-2)
+
+### IDE C/C++
+
+- Indentation et désindentation de plusieurs lignes avec Tab et Maj+Tab. Réindentation automatique par le menu **Édition** ou Ctrl+Maj+I.
+- Navigation vers la définition ou la déclaration, recherche des références et des appels entrants, et bascule entre source et en-tête. Les résultats sont cliquables.
+- Repli local des blocs, classes et fonctions multilignes. Les blocs sont dépliés à l’ouverture. Un chevron et le nombre de lignes masquées signalent un bloc replié.
+- Diagnostics clangd sur le texte en cours de saisie, avec niveaux distincts dans le texte et en marge. Coloration des inclusions, macros et types nommés dans les deux thèmes, enrichie par les symboles reconnus par clangd.
+- Serveur `rust-analyzer` configurable pour les fichiers `.rs` ouverts dans le projet. L’éditeur partage le client LSP et le repli de code. [Guide de l’IDE](IDE.md#écrire-et-contrôler-le-c-et-le-c)
+
+### Validation
+
+- 21 tests CTest sous Linux avec Qt 5.15.15 et 13 sans Qt. Les ELF de démonstration vérifient la stabilisation de XOSC et le déclenchement d’une alarme sur les deux familles. Un firmware C a vérifié le réveil sur les IRQ de `TIMER0` et `TIMER1` en émulation RP2350.
+- Vérification avec clangd 19 des diagnostics et de la coloration sur des fichiers C++ non enregistrés, ainsi que de la navigation entre plusieurs fichiers. Le routage vers le serveur Rust a été testé avec un double LSP.
+
 <a id="v0-11-0"></a>
 
 ## v0.11.0 — 2026-11-24

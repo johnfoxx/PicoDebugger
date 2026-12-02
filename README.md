@@ -1,25 +1,24 @@
 # PicoDebugger
 
-**PicoDebugger, ou PicoDbg, associe un IDE C et un débogueur graphique pour Raspberry Pi Pico, Pico W (RP2040), Pico 2 et Pico 2 W (RP2350 ARM).** Le débogueur propose une **émulation locale partielle** et une **connexion à une vraie carte par SWD**, avec la Raspberry Pi Debug Probe, OpenOCD et GDB.
+**PicoDebugger, ou PicoDbg, associe un IDE C/C++ et un débogueur graphique pour Raspberry Pi Pico, Pico W (RP2040), Pico 2 et Pico 2 W (RP2350 ARM).** Le débogueur propose une **émulation locale partielle** et une **connexion à une vraie carte par SWD**, avec la Raspberry Pi Debug Probe, OpenOCD et GDB.
 
 Le moteur est écrit en **C++11**, indépendant de Qt, et l'interface utilise **Qt Widgets**. Compiler le firmware en ELF32 ARM avant de l'ouvrir. Le mode réel utilise des processus GDB et OpenOCD externes.
 
 **L'émulation reste partielle sur les quatre cartes.** Elle ne reproduit pas tout le silicium et ne garantit pas l'exécution d'un firmware Pico SDK arbitraire. **En mode réel, le firmware s'exécute sur le matériel**, avec ses véritables CPU et périphériques ; les limites portent alors sur les accès de débogage et les vues disponibles. Le catalogue de registres reste incomplet, certains accès sont protégés et les composants externes ne sont pas tous accessibles par SWD. L'intégration matérielle est testée avec des doubles de protocole ; sa validation avec une sonde et une carte physique reste à réaliser.
 
-## Nouveautés de la v0.11.0
+## Nouveautés de la v0.12.0
 
-- **Démarrage et GPIO.** Le firmware libère explicitement les périphériques maintenus en reset. Le modèle couvre le banc GPIO numérique et le voyant intégré des Pico et Pico 2 sans Wi-Fi.
-- **Inspection des périphériques.** Consultez et modifiez les champs depuis la vue **Bits**, enrichissez le catalogue avec un SVD et naviguez plus rapidement dans les grandes listes de registres.
-- **Sessions par projet.** L’IDE rouvre le projet actif à sa fermeture. Chaque projet retrouve sa disposition de débogage, ses onglets de périphériques et les registres sélectionnés. **Ctrl+Maj+O** rétablit la disposition **Cœur 0**.
-- **IDE et pile.** Détachez les onglets de fichiers ou placez deux fichiers côte à côte. **Ctrl+clic** ouvre les définitions via clangd. L’inspecteur de pile affiche les données brutes en hexadécimal ou en binaire, à côté de la valeur décodée.
+- **Horloges et timers en émulation.** ROSC et XOSC alimentent `clk_ref`, qui cadence `WATCHDOG.TICK` sur RP2040 ou les six générateurs `TICKS` sur RP2350. Sur Pico 2 et Pico 2 W, le moteur exécute les handlers d’alarme de `TIMER0` et `TIMER1`, ainsi que SysTick. [Configurer un timer](docs/BOOT_AND_PERIPHERALS.md#activer-un-timer-sur-pico-2)
+- **Navigation C/C++.** Suivez un symbole jusqu’à sa définition ou sa déclaration, recherchez ses références ou sites d’appel et basculez entre source et en-tête. Les résultats s’ouvrent directement dans l’éditeur. [Commandes de navigation](docs/IDE.md#naviguer-et-replier-le-code)
+- **Édition et validation avant compilation.** Tab et Maj+Tab ajustent la sélection, Ctrl+Maj+I réindente le fichier ou le bloc, et le chevron en marge indique les lignes repliées. Clangd affiche ses diagnostics pendant la frappe et distingue les macros et types du projet dans les thèmes clair et sombre. [Édition et diagnostics](docs/IDE.md#écrire-et-contrôler-le-c-et-le-c)
 
-[Manuel utilisateur](UserManual.md) · [Changelog détaillé de la v0.11.0](docs/RELEASES.md#v0-11-0)
+[Manuel utilisateur](UserManual.md) · [Changelog détaillé de la v0.12.0](docs/RELEASES.md#v0-12-0)
 
 ## Commencer
 
 - [Manuel utilisateur](UserManual.md)
 - [Installation et lancement](#installation-et-lancement)
-- [Programmer en C dans l'IDE](#programmer-en-c-dans-lide)
+- [Programmer en C ou C++ dans l'IDE](#programmer-en-c-ou-c-dans-lide)
 - [Synthèse du projet et contexte de reprise](SYNTHESE.md)
 - [Déboguer une vraie carte](#déboguer-une-vraie-carte)
 - [Guide de connexion et dépannage SWD](docs/HARDWARE_DEBUG.md)
@@ -56,7 +55,7 @@ cmake -S . -B build-qt6 -DPICODBG_GUI=ON -DPICODBG_QT_MAJOR=6
 cmake --build build-qt6 -j2
 ```
 
-La v0.11.0 a été testée sous Linux avec **Qt 5.15.15**. Les 21 tests de la configuration Qt et les 13 tests du moteur seul passent. Les échanges avec clangd, les outils SWD et Doxygen sont vérifiés par la suite de tests avec des processus simulés. Le moniteur UART est vérifié via un pseudo-terminal. La validation complète avec Qt6, le Pico SDK et une carte physique reste à faire. `-DPICODBG_GUI=OFF` permet de compiler le moteur et ses tests sans Qt.
+La v0.12.0 a été testée sous Linux avec **Qt 5.15.15**. Les 21 tests de la configuration Qt et les 13 tests du moteur seul passent. Des essais avec **clangd 19** couvrent la navigation C++, les diagnostics avant compilation et la coloration de symboles issus des en-têtes. Les suites automatisées utilisent des processus simulés pour LSP, SWD et Doxygen. `-DPICODBG_GUI=OFF` permet de compiler le moteur et ses tests sans Qt.
 
 Ouvrir directement un projet ou le débogueur :
 
@@ -70,13 +69,13 @@ Ouvrir directement un projet ou le débogueur :
 
 Le choix de carte est explicite : `--board pico|pico_w|pico2|pico2_w`. L'ancienne option `--chip rp2040|rp2350` sélectionne la carte sans Wi-Fi ; les deux options sont exclusives. La carte n'est pas déduite automatiquement des attributs de l'ELF. L'exécution commence **toujours à l'arrêt**.
 
-## Programmer en C dans l'IDE
+## Programmer en C ou C++ dans l'IDE
 
-Sans argument, PicoDebugger ouvre l’IDE et reprend le projet actif lors de sa dernière fermeture. **Fermer le projet** avant de quitter ramène à l’accueil au lancement suivant. Le bouton **Débogueur**, **Ctrl+F5** et **F5** ouvrent le débogueur à la demande. **Fichier → Ouvrir l’IDE C** réaffiche la fenêtre de projet. Dans **Projet → Nouveau projet…**, choisir **Bare metal · sans Pico SDK** pour un démarrage C autonome en RAM, ou **Avec Pico SDK** pour utiliser le SDK installé. Les projets bare metal Pico 2 et Pico 2 W reçoivent `include/rp2350_regs.h`. [Guide bare metal et en-tête RP2350](docs/Guide_Pico_2_W_Bare_Metal_RP2350.md#utiliser-len-tête-rp2350-sans-sdk)
+Sans argument, PicoDebugger ouvre l’IDE et reprend le projet actif lors de sa dernière fermeture. **Fermer le projet** avant de quitter ramène à l’accueil au lancement suivant. Le bouton **Débogueur**, **Ctrl+F5** et **F5** ouvrent le débogueur à la demande. **Fichier → Ouvrir l’IDE** réaffiche la fenêtre de projet. Dans **Projet → Nouveau projet…**, choisir **Bare metal · sans Pico SDK** pour un démarrage C autonome en RAM, ou **Avec Pico SDK** pour utiliser le SDK installé. Les projets bare metal Pico 2 et Pico 2 W reçoivent `include/rp2350_regs.h`. [Guide bare metal et en-tête RP2350](docs/Guide_Pico_2_W_Bare_Metal_RP2350.md#utiliser-len-tête-rp2350-sans-sdk)
 
 Les deux modèles expliquent la compilation et le firmware dans leurs sources. Le modèle autonome commente aussi la toolchain, le script de lien SRAM, les vecteurs, la copie de `.data` et l'effacement de `.bss`. Les démos sans compilateur ARM documentent les instructions Thumb au niveau des opcodes. [Lire les exemples générés](docs/IDE.md#premier-projet)
 
-L'IDE réunit les fichiers du projet, les onglets d'édition, la coloration C et les diagnostics cliquables. **Ctrl+Espace** ouvre l'autocomplétion lorsque clangd est disponible. Le panneau **Projet → Git…** gère l'index, les diffs, les commits et le dépôt distant avec le Git installé.
+L’IDE propose la coloration C/C++, le repli des blocs et les diagnostics de clangd pendant la frappe. Le menu **Navigation** ouvre les définitions et déclarations, recherche les sites d’appel et références, et bascule entre la source et son en-tête. Le panneau **Projet → Git…** gère l’index, les diffs, les commits et le dépôt distant avec le Git installé.
 
 La barre **Recherche** se trouve entre l’éditeur et la console. Elle accepte le texte simple et les regex, surligne les occurrences et permet de remplacer ou d’insérer du texte dans tout le projet avec aperçu. Le panneau **TODO** filtre les tâches du projet et ouvre leur ligne de code. [Recherche, opérations globales et TODO](docs/IDE.md#rechercher-et-modifier-du-texte)
 
@@ -175,7 +174,7 @@ Les statuts portent sur **la fonction précise de chaque ligne**, et non sur la 
 | SRAM : lecture, écriture, exécution | Supportée | Supportée | Supportée | Supportée | 264 Kio sur RP2040 avec alias non entrelacés ; 520 Kio sur RP2350 en vue linéaire. Aucun timing d'accès matériel. |
 | Flash : lecture et exécution de l'image chargée | Supportée | Supportée | Supportée | Supportée | 2 Mio sur Pico/Pico W, 4 Mio sur Pico 2/Pico 2 W ; octets fournis par l'ELF. |
 | Programmation Flash, cache et contrôleur XIP | Aucune | Aucune | Aucune | Aucune | La lecture de l'image Flash ne simule ni son contrôleur, ni l'effacement, ni la programmation. |
-| Entrée et retour d'exception CPU | Partielle | Partielle | Aucune | Aucune | RP2040 : modèle de base HardFault/SVC et IRQ couvertes, cadres MSP/PSP. RP2350 : entrée/retour M33 refusés ; une IRQ visible ne rend pas son handler exécutable. |
+| Entrée et retour d'exception CPU | Partielle | Partielle | Partielle | Partielle | Cadres MSP/PSP pour HardFault, SVC et IRQ couvertes sur RP2040, et pour les IRQ TIMER0/1 et SysTick sur RP2350. |
 | Extensions Cortex-M33 : Thumb-2 général, IT, division, DSP, FPU, accès exclusifs, MPU, TrustZone | Sans objet | Sans objet | Aucune | Aucune | Hors couverture RP2350. Les extensions limitées citées plus haut ne constituent pas une prise en charge générale d'ARMv8-M. |
 | CPU RISC-V / Hazard3 | Sans objet | Sans objet | Aucune | Aucune | Seul le mode ARM/Thumb du RP2350 est ciblé. |
 | Boot ROM, boot2 et boot matériel complet | Aucune | Aucune | Aucune | Aucune | Démarrage direct depuis les vecteurs ELF ou `e_entry`, toujours à l'arrêt ; pas de démarrage sécurisé RP2350 ni de compatibilité générale Pico SDK. |
@@ -188,14 +187,16 @@ Le détail des instructions, fautes, exceptions, alias mémoire et hypothèses t
 | Fonction | Pico | Pico W | Pico 2 | Pico 2 W | Commentaire / détails |
 |---|---|---|---|---|---|
 | TIMER | Partielle | Partielle | Partielle | Partielle | RP2040 : un TIMER ; RP2350 : TIMER0/1 indépendants, LOCKED/SOURCE. Compteurs 64 bits, quatre alarmes par timer et IRQ ; sources d'horloge virtuelles, sans arbre d'horloge matériel. |
+| ROSC / XOSC / CLOCKS | Partielle | Partielle | Partielle | Partielle | Oscillateurs virtuels, stabilisation XOSC, sélection et diviseur de `clk_ref` reliés aux générateurs de ticks. |
+| TICKS | Sans objet | Sans objet | Partielle | Partielle | Six diviseurs indépendants avec registres CTRL/CYCLES/COUNT. Sorties reliées à TIMER0/1 et SysTick. |
 | UART0/1 | Partielle | Partielle | Partielle | Partielle | FIFO TX/RX, capture TX, injection RX, loopback interne, seuils/IRQ et timeout virtuel. Pas de baud physique, modem, IrDA, DMA ni simulation complète des erreurs de trame. |
 | SPI0/1 | Partielle | Partielle | Partielle | Partielle | Maître Motorola 4–16 bits, FIFO et IRQ, uniquement en loopback interne. Pas d'esclave externe, de mode esclave ni de DMA. |
 | PWM | Partielle | Partielle | Partielle | Partielle | 8 slices sur RP2040, 12 sur RP2350 ; compteurs, diviseur, CC/TOP bufferisés, wrap et IRQ. Pas de forme d'onde sur broche, d'entrée B ni de DREQ/DMA. |
 | SIO : CPUID, FIFO inter-cœurs, spinlocks, GPIO | Partielle | Partielle | Partielle | Partielle | Identifiant de cœur, échanges FIFO, verrous et registres GPIO OUT/OE avec SET/CLR/XOR ; registres bas/hauts aux adresses RP2350. Pas de pinmux, d'entrées électriques, d'interpolateurs ni de doorbells RP2350. |
 | Commande de la LED intégrée | GPIO25/SIO | Aucune | GPIO25/SIO | Aucune | Le voyant suit la configuration du pad et la sortie SIO. Sur W, il affiche un état indisponible pour WL_GPIO0. |
 | RESETS | Partielle | Partielle | Partielle | Partielle | Lignes actives au démarrage. Libération immédiate des blocs sélectionnés. Maintien en reset des modèles TIMER/UART/SPI/PWM et des banques GPIO. |
-| WATCHDOG | Partielle | Partielle | Partielle | Partielle | Registres SCRATCH0..7 uniquement ; compteur, expiration et reset watchdog absents. |
-| NVIC / SysTick / SCB | Partielle | Partielle | Partielle | Partielle | Enable/pending, compteur virtuel, VTOR et état propre à chaque cœur ; priorités configurables absentes. RP2350 : deux banques pour IRQ0..51, sans exécution des exceptions M33. |
+| WATCHDOG | Partielle | Partielle | Partielle | Partielle | Registres SCRATCH0..7, plus `TICK` sur RP2040. Expiration et reset watchdog hors couverture. |
+| NVIC / SysTick / SCB | Partielle | Partielle | Partielle | Partielle | Enable/pending, compteur virtuel et VTOR par cœur. Le RP2350 expose deux banques pour IRQ0..51 et exécute les handlers TIMER0/1 et SysTick avec des priorités fixes. |
 | ADC / I2C0/1 / DMA / PIO | Aucune | Aucune | Aucune | Aucune | Registres et champs décrits, sans conversions ADC, transferts I2C/DMA ni exécution PIO. PIO0/1 sur RP2040 ; PIO0/1/2 sur RP2350. Valeurs courantes indisponibles. |
 | USB, horloges / PLL, gestion de l'alimentation | Aucune | Aucune | Aucune | Aucune | Blocs inventoriés, descriptions incomplètes ou absentes. Pas de trafic USB, de fréquences physiques ni de simulation de l'alimentation. |
 | GPIO du banc 0 | Partiel | Partiel | Partiel | Partiel | Configuration des pads, contrôle numérique SIO et interruptions. Les connexions électriques externes restent documentaires. |
