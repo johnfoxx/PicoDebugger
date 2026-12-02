@@ -28,7 +28,7 @@ Pour les ajouts après v0.4.0 : [fenêtre de périphériques et navigation](INTE
 
 La fenêtre s'ouvre maximisée. Garder **Pico / RP2040** et **Contexte : cœur 0** pour les chapitres 1 à 6. Le cœur 0 est arrêté avant la première instruction ; le cœur 1 est **RETENU**. La sélection d'un cœur ne le démarre pas.
 
-Les quatre cartes du sélecteur utilisent deux modèles de puces partiels : celui du RP2040 possède un modèle d'exceptions plus avancé, celui du RP2350 refuse encore les entrées d'exception M33. L'aide détaille les autres différences. Ce libellé porte sur la simulation du logiciel, pas sur la fiabilité de la carte physique.
+Les quatre cartes du sélecteur utilisent deux modèles de puces partiels. Sur RP2350, les handlers TIMER0/1 et SysTick sont couverts. L’aide détaille les différences de simulation entre les puces.
 
 | Action | Accès |
 |---|---|
@@ -194,7 +194,7 @@ python3 examples/make_peripheral_demo.py build-gui/rp2350-peripherals.elf --chip
 ./build-gui/pico-debugger --chip rp2350 build-gui/rp2350-peripherals.elf
 ```
 
-Cet exemple possède ses propres vecteurs et instructions Thumb, sans dépendance au démarrage du SDK. Il configure les modèles accessibles en polling et évite de demander un handler d'IRQ M33.
+Cet exemple possède ses propres vecteurs et instructions Thumb, sans dépendance au démarrage du SDK. Il configure TICKS sur Pico 2, puis lit le registre `INTR` en boucle pour détecter l’alarme.
 
 1. Ouvrir les inspecteurs **UART0**, **TIMER0**, **PWM** et **SIO**. Les détacher seulement si une observation simultanée est utile.
 2. Faire F10 pour observer l'initialisation, ou F5 pour atteindre **BKPT #3**.
@@ -206,7 +206,7 @@ Cet exemple possède ses propres vecteurs et instructions Thumb, sans dépendanc
 
 UARTEN et RXE doivent être actifs et la FIFO doit avoir de la place. La saisie RX est encodée en UTF-8, sans ajout automatique de retour ligne. La sortie TX montre les derniers octets capturés (environ 64 Kio), affichés en Latin-1 : ce n'est pas un terminal UTF-8 complet ni une émulation de terminal série. Le reset efface cet historique. L'injection est indisponible après un arrêt terminal nécessitant un reset.
 
-Les compteurs sont virtuels : à l'arrêt, ils n'avancent pas avec l'horloge de l'ordinateur. Un pas peut les faire avancer même si l'instruction n'accède pas au périphérique. Les IRQ RP2350 peuvent être visibles dans NVIC, mais leur prise provoque un arrêt hors couverture M33.
+Un pas peut faire avancer les compteurs même si l’instruction n’accède pas au périphérique. À l’arrêt, les compteurs suivent uniquement les avances explicites du temps virtuel. Pour utiliser un handler d’alarme sur Pico 2, configurer le timer et son vecteur. [Configuration de TIMER0/1](BOOT_AND_PERIPHERALS.md#activer-un-timer-sur-pico-2)
 
 Pour le même exemple en RP2040 :
 

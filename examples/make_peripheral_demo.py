@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Generate an actual Thumb ELF for offline direct startup on RP2040/RP2350.
 
-The program sends OK through UART0, starts PWM0, sets GPIO25 output latches,
-polls a timer alarm, saves the time at 0x20000000, then executes BKPT #3.
+The program starts XOSC and selects it for the timer tick, sends OK through
+UART0, starts PWM0, sets GPIO25 output latches, then polls a timer alarm,
+saves the time at 0x20000000 and executes BKPT #3.
 It is a debugger fixture, not a ROM-bootable Pico SDK/UF2 image.
 """
 import argparse
@@ -42,6 +43,21 @@ def make_elf(chip):
     pwm = 0x400A8000 if pico2 else 0x40050000
     reset_clr = 0x40023000 if pico2 else 0x4000F000
     reset_bits = (6, 9, 16, 23, 26) if pico2 else (5, 8, 14, 21, 22)
+    xosc = 0x40048000 if pico2 else 0x40024000
+    clocks = 0x40010000 if pico2 else 0x40008000
+    store(xosc, 0xAA0)           # XOSC : plage 1–15 MHz.
+    store(xosc + 0x0C, 1)      # Une période de stabilisation de 256 cycles.
+    store(xosc + 0x2000, 0xFAB << 12)  # Activation par alias SET.
+    load(0, xosc + 4)
+    loop = len(code)
+    code.extend([0x6801, 0x2900])  # LDR puis CMP : STABLE est le bit de signe.
+    code.append(0xD500 | ((loop - len(code) - 2) & 0xFF))  # BPL : attendre STABLE.
+    store(clocks + 0x30, 2)      # CLK_REF_CTRL.SRC = XOSC.
+    if pico2:
+        store(0x4010801C, 12)  # TIMER0_CYCLES : un tick par microseconde virtuelle.
+        store(0x40108018, 1)   # TIMER0_CTRL.ENABLE.
+    else:
+        store(0x4005802C, 0x20C)  # WATCHDOG.TICK : 12 cycles, ENABLE.
     store(reset_clr, sum(1 << bit for bit in reset_bits))  # IO_BANK0, PADS_BANK0, PWM, TIMER, UART0.
     store(uart + 0x2C, 0x70)   # UARTLCR_H : mots de 8 bits, FIFO active.
     store(uart + 0x30, 0x301)  # UARTCR : activer UART, TX et RX.

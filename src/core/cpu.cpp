@@ -108,7 +108,8 @@ std::string Cpu::flags() const {
         " T=" + std::to_string(bool(xpsr & 0x01000000u)) + " IPSR=" + std::to_string(xpsr & 0x1ffu);
 }
 bool enterException(Cpu& cpu, Memory& memory, unsigned core, unsigned number, uint32_t returnPc) {
-    if (memory.description().chip == Chip::RP2350)
+    // Secure-only M33 uses the same basic frame and EXC_RETURN values for these vectors.
+    if (memory.description().chip == Chip::RP2350 && (number < 15 || number > 23))
         throw Error(ErrorKind::Unsupported, "Entrée d'exception Cortex-M33/TrustZone non émulée", returnPc);
     if (cpu.lockup || (number == 3 && (cpu.xpsr & 0x1ffu) == 3)) { cpu.lockup = true; return false; }
     cpu.syncSp();

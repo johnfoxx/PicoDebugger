@@ -1,4 +1,5 @@
 #include "picodbg/peripherals.hpp"
+#include "picodbg/ticks.hpp"
 #include "registers/catalog_details.hpp"
 #include <algorithm>
 
@@ -36,7 +37,7 @@ void timerRegisters(PeripheralDescription& device, bool pico2) {
     if (pico2) {
         device.registers.push_back({device.base + 0x34, "LOCKED", "RW", "Verrouille les écritures jusqu'au reset du périphérique",
             {flag("LOCKED", 0, "Écriture des registres", "Autorisée", "Verrouillée")}});
-        device.registers.push_back({device.base + 0x38, "SOURCE", "RW", "Deux sources virtuelles, arbre d'horloge absent",
+        device.registers.push_back({device.base + 0x38, "SOURCE", "RW", "Générateur TICKS du timer ou clk_sys virtuel",
             {flag("CLK_SYS", 0, "Source du compteur", "Tick", "clk_sys")}});
     }
     const uint32_t offset = pico2 ? 0x3cu : 0x34u;
@@ -50,6 +51,76 @@ void timerRegisters(PeripheralDescription& device, bool pico2) {
         for (unsigned n = 0; n < 4; ++n)
             device.registers.back().fields.push_back(flag("ALARM" + std::to_string(n), n, irqNotes[i], zero[i], one[i]));
     }
+}
+void tickRegisters(PeripheralDescription& device) {
+    const char* channels[] = {"PROC0", "PROC1", "TIMER0", "TIMER1", "WATCHDOG", "RISCV"};
+    for (unsigned i = 0; i < TickGenerator::channelCount; ++i) {
+        const auto address = device.base + i * TickGenerator::stride;
+        const std::string name = channels[i];
+        auto running = flag("RUNNING", 1, "État du générateur", "Arrêté", "En cours");
+        running.access = "RO";
+        device.registers.emplace_back(address, name + "_CTRL", "RW", "Commande et état du générateur",
+            std::vector<RegisterField>{flag("ENABLE", 0, "Génération des ticks", "Désactivée", "Activée"), running});
+        device.registers.emplace_back(address + 4u, name + "_CYCLES", "RW", "Période du tick",
+            std::vector<RegisterField>{{"CYCLES", 0, 9, "Nombre de cycles de l’horloge de référence par tick"}});
+        device.registers.emplace_back(address + 8u, name + "_COUNT", "RO", "Décompte courant",
+            std::vector<RegisterField>{{"COUNT", 0, 9, "Cycles restants avant le prochain tick"}});
+    }
+    device.coverage = "Partiel (compteurs et sorties TIMER/SysTick)";
+}
+void clockRegisters(PeripheralDescription& device, bool pico2) {
+    const std::vector<FieldMeaning> sources = {{0, "ROSC"}, {1, "Auxiliaire"}, {2, "XOSC"}, {3, "LPOSC"}};
+    describeRegister(device, 0x30, "CLK_REF_CTRL", "RW", "Source de référence des générateurs de ticks",
+        {{"SRC", 0, 2, "Sorties ROSC et XOSC émulées", sources}, {"AUXSRC", 5, 2, "Sélection auxiliaire"}});
+    describeRegister(device, 0x34, "CLK_REF_DIV", "RW", "Diviseur entier de clk_ref",
+        {{"INT", pico2 ? 16u : 8u, pico2 ? 8u : 2u, "Diviseur de la référence"}});
+    describeRegister(device, 0x38, "CLK_REF_SELECTED", "RO", "Source active, codée par un seul bit",
+        {{"SELECTED", 0, pico2 ? 4u : 3u, "Masque de la source active", {{0, "Horloge arrêtée"}, {1, "ROSC"}, {4, "XOSC"}}}});
+    device.coverage = "Partiel (clk_ref)";
+}
+void oscillatorRegisters(PeripheralDescription& device, bool pico2) {
+    const bool crystal = device.name == "XOSC";
+    const unsigned ringOffset = pico2 ? 4u : 0u;
+    const std::vector<FieldMeaning> keys = {{0xd1e, "Désactiver"}, {0xfab, "Activer"}};
+    const std::vector<FieldMeaning> ranges = crystal
+        ? (pico2 ? std::vector<FieldMeaning>{{0xaa0, "1–15 MHz"}, {0xaa1, "10–30 MHz"}, {0xaa2, "25–60 MHz"}, {0xaa3, "40–100 MHz"}}
+                 : std::vector<FieldMeaning>{{0xaa0, "1–15 MHz"}})
+        : std::vector<FieldMeaning>{{0xfa4, "Basse"}, {0xfa5, "Moyenne"}, {0xfa7, "Haute"}, {0xfa6, "Très haute"}};
+    describeRegister(device, 0, "CTRL", "RW", "Commande de l’oscillateur",
+        {{"ENABLE", 12, 12, "Code de commande", keys}, {"FREQ_RANGE", 0, 12, "Plage de fréquence", ranges}});
+    auto& status = describeRegister(device, crystal ? 4u : 0x18u + ringOffset, "STATUS", "RW", "État de l’oscillateur",
+        {{"STABLE", 31, 1, "Sortie stable", {}, "RO"}, {"BADWRITE", 24, 1, "Écriture invalide", {}, "W1C"},
+         {"ENABLED", 12, 1, "Oscillateur activé", {}, "RO"}});
+    status.fields.push_back(crystal ? RegisterField{"FREQ_RANGE", 0, 2, "Plage active", {}, "RO"}
+                                    : RegisterField{"DIV_RUNNING", 16, 1, "Diviseur actif", {}, "RO"});
+    describeRegister(device, crystal ? 8u : 0x0cu + ringOffset, "DORMANT", "RW", "Arrêt et réveil par écriture",
+        {{"DORMANT", 0, 32, "Commande", {{0x636f6d61u, "Arrêter"}, {0x77616b65u, "Réveiller"}}}});
+    if (crystal) {
+        describeRegister(device, 0x0c, "STARTUP", "RW", "Délai de stabilisation",
+            {{"DELAY", 0, 14, "Groupes de 256 cycles XOSC"}, flag("X4", 20, "Multiplier le délai par quatre")});
+        describeRegister(device, pico2 ? 0x10u : 0x1cu, "COUNT", "RW", "Décompte cadencé par XOSC",
+            {{"COUNT", 0, pico2 ? 16u : 8u, pico2 ? "Écriture du décompte, lecture du bit d’activité" : "Cycles restants"}});
+    } else {
+        for (unsigned group = 0; group < 2; ++group) {
+            std::vector<RegisterField> fields = {{"PASSWD", 16, 16, "Code 0x9696 pour appliquer le réglage"}};
+            for (unsigned stage = 0; stage < 4; ++stage)
+                fields.emplace_back("DS" + std::to_string(group * 4 + stage), stage * 4, 3, "Réglage de l’étage ROSC");
+            if (pico2 && !group) {
+                fields.push_back(flag("DS0_RANDOM", 3, "Randomisation de l’étage 0"));
+                fields.push_back(flag("DS1_RANDOM", 7, "Randomisation de l’étage 1"));
+            }
+            describeRegister(device, 4u + group * 4, group ? "FREQB" : "FREQA", "RW", "Réglages mémorisés", std::move(fields));
+        }
+        if (pico2) describeRegister(device, 0x0c, "RANDOM", "RW", "Graine du bruit virtuel", {{"SEED", 0, 32, "Graine"}});
+        describeRegister(device, 0x10u + ringOffset, "DIV", "RW", "Diviseur ROSC avec code de commande",
+            {{"DIV", 0, pico2 ? 16u : 12u, pico2 ? "Code 0xaa00 + diviseur" : "Code 0xaa0 + diviseur"}});
+        describeRegister(device, 0x14u + ringOffset, "PHASE", "RW", "Sortie ROSC utilisée par clk_ref",
+            {{"PASSWD", 4, 8, "Code 0xaa pour appliquer le réglage"}, flag("ENABLE", 3, "Activer la sortie"),
+             flag("FLIP", 2, "Inversion mémorisée"), {"SHIFT", 0, 2, "Décalage mémorisé"}});
+        describeRegister(device, 0x1cu + ringOffset, "RANDOMBIT", "RO", "Bit pseudo-aléatoire déterministe", {{"RANDOMBIT", 0, 1, "Bruit virtuel"}});
+        describeRegister(device, 0x20u + ringOffset, "COUNT", "RW", "Décompte cadencé par ROSC", {{"COUNT", 0, pico2 ? 16u : 8u, "Cycles restants"}});
+    }
+    device.coverage = "Partiel (oscillateur virtuel)";
 }
 void add(PeripheralDescription& device, uint32_t offset, const char* name, const char* access, const char* note) {
     device.registers.push_back({device.base + offset, name, access, note, {}});
@@ -237,6 +308,9 @@ std::vector<PeripheralDescription> peripheralCatalog(Chip chip) {
             device.registers.clear(); timerRegisters(device, chip == Chip::RP2350);
             device.coverage = "Partiel (temps virtuel)";
         }
+        if (device.name == "TICKS") tickRegisters(device);
+        if (device.name == "CLOCKS") clockRegisters(device, chip == Chip::RP2350);
+        if (device.name == "XOSC" || device.name == "ROSC") oscillatorRegisters(device, chip == Chip::RP2350);
         if (device.name == "UART0" || device.name == "UART1") serialRegisters(device, true);
         if (device.name == "SPI0" || device.name == "SPI1") serialRegisters(device, false);
         if (device.name == "PWM") pwmRegisters(device, chip == Chip::RP2350);
@@ -308,7 +382,11 @@ std::vector<PeripheralDescription> peripheralCatalog(Chip chip) {
             for (unsigned i = 0; i < 8; ++i)
                 describeRegister(device, 0xc + 4u * i, "SCRATCH" + std::to_string(i), "RW", "Registre scratch",
                     {{"DATA", 0, 32, "Mot de stockage logiciel"}});
-            device.coverage = "Partiel (scratch uniquement)";
+            if (chip == Chip::RP2040)
+                describeRegister(device, 0x2c, "TICK", "RW", "Générateur de ticks du TIMER et de SysTick",
+                    {{"CYCLES", 0, 9, "Cycles de clk_ref par tick"}, flag("ENABLE", 9, "Activer le générateur"),
+                     {"RUNNING", 10, 1, "Générateur cadencé", {}, "RO"}, {"COUNT", 11, 9, "Cycles restants", {}, "RO"}});
+            device.coverage = chip == Chip::RP2040 ? "Partiel (scratch et TICK)" : "Partiel (scratch uniquement)";
         }
         describePeripheralRegisters(chip, device);
         result.push_back(device);

@@ -16,6 +16,7 @@ public:
     void advanceClocks(uint64_t ticks, uint64_t systemCycles);
     uint32_t interrupts() const { return (rawInterrupts_ & enabled_) | forced_; }
     bool hasScheduledAlarm() const { return armed_ != 0 && !paused_; }
+    bool usesSystemClock() const { return systemSource_; }
 private:
     Chip chip_;
     uint32_t base_;

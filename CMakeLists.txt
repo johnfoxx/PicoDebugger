@@ -12,7 +12,7 @@ set_property(CACHE PICODBG_QT_MAJOR PROPERTY STRINGS AUTO 5 6)
 add_library(picodbg_core
     src/core/chip.cpp src/core/board.cpp src/core/memory.cpp src/core/elf.cpp
     src/core/thumb.cpp src/core/cpu.cpp src/core/debugger.cpp src/core/target.cpp
-    src/core/timer.cpp src/core/peripherals.cpp src/core/peripheral_bus.cpp
+    src/core/timer.cpp src/core/peripherals.cpp src/core/peripheral_bus.cpp src/core/reference_clock.cpp
     src/core/serial.cpp src/core/pwm.cpp
     src/core/registers/catalog_details.cpp src/core/registers/adc.cpp
     src/core/registers/i2c.cpp src/core/registers/dma.cpp src/core/registers/pio.cpp

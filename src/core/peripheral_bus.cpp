@@ -1,5 +1,6 @@
 #include "picodbg/peripheral_bus.hpp"
 #include "picodbg/chip.hpp"
+#include "atomic_alias.hpp"
 
 namespace picodbg {
 namespace {
@@ -8,9 +9,6 @@ constexpr uint32_t gpioCtrlReset = 0x1fu;
 bool in(uint32_t address, uint32_t base) { return address >= base && address - base < 0x4000u; }
 bool inRegisters(uint32_t address, uint32_t base, uint32_t size) {
     return in(address, base) && ((address - base) & 0xfffu) < size;
-}
-uint32_t atomic(uint32_t old, uint32_t value, uint32_t offset) {
-    switch (offset >> 12) { case 0: return value; case 1: return old ^ value; case 2: return old | value; default: return old & ~value; }
 }
 bool gpioOverride(bool signal, uint32_t mode) {
     switch (mode & 3u) {
@@ -29,7 +27,7 @@ template<class Action> auto atDevice(uint32_t base, Action action) -> decltype(a
     }
 }
 }
-PeripheralBus::PeripheralBus(Chip chip) : chip_(chip), timers_{{Timer(chip, chip == Chip::RP2040 ? 0x40054000 : 0x400b0000), Timer(chip, 0x400b8000)}}, pwm_(chip) { reset(); }
+PeripheralBus::PeripheralBus(Chip chip) : chip_(chip), referenceClock_(chip), timers_{{Timer(chip, chip == Chip::RP2040 ? 0x40054000 : 0x400b0000), Timer(chip, 0x400b8000)}}, pwm_(chip) { reset(); }
 uint32_t PeripheralBus::timerBase(unsigned i) const { return chip_ == Chip::RP2040 ? 0x40054000u : 0x400b0000u + i * 0x8000u; }
 uint32_t PeripheralBus::uartBase(unsigned i) const { return chip_ == Chip::RP2040 ? 0x40034000u + i * 0x4000u : 0x40070000u + i * 0x8000u; }
 uint32_t PeripheralBus::spiBase(unsigned i) const { return chip_ == Chip::RP2040 ? 0x4003c000u + i * 0x4000u : 0x40080000u + i * 0x8000u; }
@@ -103,7 +101,15 @@ unsigned PeripheralBus::resetBit(unsigned kind, unsigned index) const {
 }
 bool PeripheralBus::held(unsigned kind, unsigned i) const { return reset_ & (1u << resetBit(kind, i)); }
 void PeripheralBus::reset() {
+    referenceClock_.reset();
     for (auto& timer : timers_) timer.reset();
+    ticks_ = {};
+    watchdogTick_ = {};
+    if (chip_ == Chip::RP2040) {
+        // Keep the existing direct-ELF 1 us tick until firmware reconfigures it.
+        watchdogTick_.setCycles(12);
+        watchdogTick_.setControl(1);
+    }
     for (auto& uart : uarts_) uart.reset();
     for (auto& spi : spis_) spi.reset();
     pwm_.reset();
@@ -119,7 +125,8 @@ void PeripheralBus::reset() {
     sampleGpioEdges(false);
 }
 bool PeripheralBus::handles(uint32_t address) const {
-    if (in(address, pwmBase())) return true;
+    if (in(address, pwmBase()) || referenceClock_.handles(address)) return true;
+    if (chip_ == Chip::RP2350 && in(address, TickGenerator::base)) return true;
     if (inRegisters(address, ioBankBase(), gpioCount(chip_) * 8u) ||
         inRegisters(address, padsBankBase(), 4u + gpioCount(chip_) * 4u) || gpioIrqAddress(address) ||
         address == 0xd0000004u || (chip_ == Chip::RP2350 && address == 0xd0000008u)) return true;
@@ -129,6 +136,16 @@ bool PeripheralBus::handles(uint32_t address) const {
     return false;
 }
 uint32_t PeripheralBus::read(uint32_t address, bool inspect) {
+    if (referenceClock_.handles(address)) return referenceClock_.read(address);
+    if (chip_ == Chip::RP2350 && inRegisters(address, TickGenerator::base, TickGenerator::channelCount * TickGenerator::stride)) {
+        const auto reg = (address - TickGenerator::base) & 0xfffu;
+        const auto& tick = ticks_[reg / TickGenerator::stride];
+        switch (reg % TickGenerator::stride) {
+        case 0: return tick.control(referenceClock_.running());
+        case 4: return tick.cycles();
+        case 8: return tick.count();
+        }
+    }
     if (inRegisters(address, ioBankBase(), gpioCount(chip_) * 8u)) {
         const auto offset = (address - ioBankBase()) & 0xfffu;
         return (offset & 4u) ? gpioCtrl_[offset / 8u] : gpioStatus(offset / 8u);
@@ -165,6 +182,8 @@ uint32_t PeripheralBus::read(uint32_t address, bool inspect) {
     if (in(address, watchdogBase())) {
         const auto offset = (address - watchdogBase()) & 0xfffu;
         if (offset >= 0xc && offset < 0x2c) return scratch_[(offset - 0xc) / 4];
+        if (chip_ == Chip::RP2040 && offset == 0x2c)
+            return watchdogTick_.cycles() | (watchdogTick_.control(referenceClock_.running()) << 9) | (watchdogTick_.count() << 11);
     }
     if (address >= 0xd0000010 && address < 0xd0000050) {
         if (chip_ == Chip::RP2040) {
@@ -178,6 +197,17 @@ uint32_t PeripheralBus::read(uint32_t address, bool inspect) {
     throw Error(ErrorKind::Unsupported, "Registre périphérique non émulé", address);
 }
 void PeripheralBus::write(uint32_t address, uint32_t value) {
+    if (referenceClock_.handles(address)) { referenceClock_.write(address, value); return; }
+    if (chip_ == Chip::RP2350 && inRegisters(address, TickGenerator::base, TickGenerator::channelCount * TickGenerator::stride)) {
+        const auto offset = address - TickGenerator::base;
+        const auto reg = offset & 0xfffu;
+        auto& tick = ticks_[reg / TickGenerator::stride];
+        switch (reg % TickGenerator::stride) {
+        case 0: tick.setControl(atomic(tick.control(), value, offset)); return;
+        case 4: tick.setCycles(atomic(tick.cycles(), value, offset)); return;
+        case 8: throw Error(ErrorKind::Unsupported, "TICKS_COUNT en lecture seule", address);
+        }
+    }
     if (inRegisters(address, ioBankBase(), gpioCount(chip_) * 8u)) {
         const auto offset = address - ioBankBase();
         if (!(offset & 4u)) throw Error(ErrorKind::Unsupported, "GPIO_STATUS en lecture seule", address);
@@ -251,6 +281,12 @@ void PeripheralBus::write(uint32_t address, uint32_t value) {
     if (in(address, watchdogBase())) {
         const auto offset = address - watchdogBase(), reg = offset & 0xfffu;
         if (reg >= 0xc && reg < 0x2c) { auto& word = scratch_[(reg - 0xc) / 4]; word = atomic(word, value, offset); return; }
+        if (chip_ == Chip::RP2040 && reg == 0x2c) {
+            const auto config = atomic(watchdogTick_.cycles() | ((watchdogTick_.control() & 1u) << 9), value, offset);
+            watchdogTick_.setCycles(config);
+            watchdogTick_.setControl(config >> 9);
+            return;
+        }
     }
     if (address >= 0xd0000010 && address < (chip_ == Chip::RP2040 ? 0xd0000030u : 0xd0000050u)) {
         const uint32_t offset = address - 0xd0000010;
@@ -266,11 +302,23 @@ void PeripheralBus::write(uint32_t address, uint32_t value) {
     }
     throw Error(ErrorKind::Unsupported, "Écriture périphérique non émulée", address);
 }
-void PeripheralBus::advance(uint64_t quanta) {
-    // Both sources currently use deterministic virtual units. System cycles
-    // are supplied explicitly so a later clock tree can replace this policy.
-    for (unsigned i = 0; i < 2; ++i)
-        if (!held(0, i) && (i == 0 || chip_ == Chip::RP2350)) timers_[i].advanceClocks(quanta, quanta);
+std::array<uint64_t, 2> PeripheralBus::advance(uint64_t quanta) {
+    std::array<uint64_t, 2> processorTicks{};
+    const auto cycles = referenceClock_.advance(quanta);
+    if (chip_ == Chip::RP2040) {
+        const auto emitted = watchdogTick_.advance(cycles);
+        if (!held(0, 0)) timers_[0].advance(emitted);
+        processorTicks.fill(emitted);
+    } else {
+        // clk_sys retains one virtual cycle per quantum.
+        for (unsigned i = 0; i < 2; ++i) {
+            processorTicks[i] = ticks_[i].advance(cycles);
+            const auto timerTicks = ticks_[2 + i].advance(cycles);
+            if (!held(0, i)) timers_[i].advanceClocks(timerTicks, quanta);
+        }
+        ticks_[4].advance(cycles);
+        ticks_[5].advance(cycles);
+    }
     while (quanta--) {
         if (!held(3, 0)) pwm_.tick();
         for (unsigned i = 0; i < 2; ++i) {
@@ -280,8 +328,9 @@ void PeripheralBus::advance(uint64_t quanta) {
         bool serialWork = !held(3, 0) && pwm_.running();
         for (unsigned i = 0; i < 2; ++i)
             serialWork = serialWork || (!held(1, i) && uarts_[i].hasWork()) || (!held(2, i) && spis_[i].hasWork());
-        if (!serialWork) return;
+        if (!serialWork) break;
     }
+    return processorTicks;
 }
 uint64_t PeripheralBus::interrupts(unsigned core) const {
     uint64_t lines = timers_[0].interrupts();
@@ -299,11 +348,16 @@ uint64_t PeripheralBus::interrupts(unsigned core) const {
 bool PeripheralBus::hasEvents() const {
     if (!held(3, 0) && pwm_.running()) return true;
     for (unsigned i = 0; i < 2; ++i) {
-        if ((i == 0 || chip_ == Chip::RP2350) && !held(0, i) && timers_[i].hasScheduledAlarm()) return true;
+        const auto& tick = chip_ == Chip::RP2040 ? watchdogTick_ : ticks_[2 + i];
+        if ((i == 0 || chip_ == Chip::RP2350) && !held(0, i) && timers_[i].hasScheduledAlarm() &&
+            (timers_[i].usesSystemClock() || (referenceClock_.canRun() && tick.running()))) return true;
         if (!held(1, i) && uarts_[i].hasWork()) return true;
         if (!held(2, i) && spis_[i].hasWork()) return true;
     }
     return false;
+}
+bool PeripheralBus::processorTickRunning(unsigned core) const {
+    return referenceClock_.canRun() && (chip_ == Chip::RP2040 ? watchdogTick_ : ticks_[core]).running();
 }
 bool PeripheralBus::receiveUart(unsigned index, uint8_t byte) {
     if (index > 1) throw Error(ErrorKind::InvalidArgument, "UART invalide");

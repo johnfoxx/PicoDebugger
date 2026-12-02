@@ -143,12 +143,24 @@ void catalogTests() {
                 check(device.base == 0x40054000 && device.registers.back().address == 0x40054040, "RP2040 TIMER/INTS mapping");
             if (device.name == "TIMER1")
                 check(device.base == 0x400b8000 && device.registers.back().address == 0x400b8048, "RP2350 TIMER1 has different INTS offset");
+            if (device.name == "TICKS") {
+                check(device.base == 0x40108000 && device.registers.size() == 18, "All six live TICKS generators appear in the peripheral catalog");
+                const auto& ctrl = device.registers.at(6);
+                check(ctrl.name == "TIMER0_CTRL" && fieldWriteMode(ctrl, ctrl.fields.at(0)) == FieldWriteMode::Value &&
+                      fieldWriteMode(ctrl, ctrl.fields.at(1)) == FieldWriteMode::Unavailable,
+                      "The inspector can edit ENABLE and displays RUNNING as read-only");
+            }
+            if (device.name == "XOSC" || device.name == "ROSC" || device.name == "CLOCKS") {
+                Memory memory(chip);
+                check(!device.registers.empty() && device.coverage != "Non émulé", "Clock registers are available without importing an SVD");
+                for (const auto& reg : device.registers) memory.peek(reg.address, 4);
+            }
         }
         const auto profile = describe(chip);
         for (size_t i = 1; i < profile.regions.size(); ++i)
             check(profile.regions[i - 1].end <= profile.regions[i].begin, "Memory map windows must not overlap");
         check(names.count("SIO") && names.count("UART0") && names.count("DMA") && names.count("PIO0"), "Unimplemented devices stay visible");
-        if (chip == Chip::RP2350) check(names.count("TIMER1") && names.count("PIO2") && names.count("OTP_DATA") && names.count("SIO_NONSEC"), "RP2350-specific inventory");
+        if (chip == Chip::RP2350) check(names.count("TIMER1") && names.count("TICKS") && names.count("PIO2") && names.count("OTP_DATA") && names.count("SIO_NONSEC"), "RP2350-specific inventory");
         std::cout << (chip == Chip::RP2350 ? "RP2350" : "RP2040") << ": " << devices.size()
                   << " blocks, " << registerCount << " registers, " << fieldCount << " fields described\n";
     }

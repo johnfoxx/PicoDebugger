@@ -31,6 +31,10 @@ void boards() {
         d.advanceTime(3);
         check(d.memory.peek(timer + 0x28, 4) == 0, "Timer remains stopped until released");
         d.memory.write(pico2 ? 0x40023000 : 0x4000f000, 1u << (pico2 ? 23 : 21), 4);
+        if (pico2) {
+            d.memory.write(0x4010801c, 12, 4);
+            d.memory.write(0x40108018, 1, 4);
+        }
         d.advanceTime(9); check(d.memory.peek(timer + 0x28, 4) == 9, "Board uses correct timer model");
         const auto revision = d.revision();
         unsigned cpuAccesses = 0;

@@ -6,7 +6,7 @@ Oui, avec le **démarrage direct** proposé par ce débogueur. Le chargeur insta
 
 Le démarrage direct laisse le cœur 1 retenu et commence avec toutes les lignes RESETS actives. `RESET` vaut `0x01ffffff` sur RP2040 et `0x1fffffff` sur RP2350. `RESET_DONE` vaut zéro. Le firmware libère les blocs utilisés en effaçant leurs bits dans `RESET`, par exemple en écrivant leur masque via l'alias CLR à l'adresse `RESET + 0x3000`. Ensuite, il peut vérifier les mêmes bits dans `RESET_DONE`. L'émulateur signale cette libération immédiatement et les périphériques libérés avancent en temps virtuel.
 
-Ce mode saute la ROM et la séquence d'alimentation. Les fonctions ROM, la configuration d'horloges, le boot sécurisé RP2350, certaines instructions Thumb-2/FPU et les exceptions M33 restent des obstacles à l'exécution de firmwares Pico SDK.
+Ce mode saute la ROM et la séquence d'alimentation. Les fonctions ROM, les PLL et les horloges hors `clk_ref`, le boot sécurisé RP2350, certaines instructions Thumb-2/FPU et les exceptions M33 hors TIMER0/1 et SysTick restent des obstacles à l'exécution de firmwares Pico SDK.
 
 Le bandeau de la GUI indique ce mode en permanence. Après chargement/reset, le journal et la barre d'état donnent PC, SP et VTOR. Choisir le profil Pico 2 avant de charger un ELF RP2350, ou utiliser `--chip rp2350`. Les attributs ARM de l'ELF ne sélectionnent pas automatiquement la puce.
 
@@ -19,7 +19,7 @@ python3 examples/make_peripheral_demo.py build-gui/rp2350-peripherals.elf --chip
 ./build-gui/pico-debugger --chip rp2350 build-gui/rp2350-peripherals.elf
 ```
 
-L'ELF contient de véritables instructions Thumb et une table de vecteurs. Il configure UART0, émet `OK`, démarre PWM0, positionne les latches GPIO25, attend une alarme TIMER0 par polling, stocke le compteur à `0x20000000`, puis s'arrête sur `BKPT #3`. Utiliser F10 pour les instructions ou F5 pour atteindre cet arrêt. Une variante `--chip rp2040` est disponible dans le générateur.
+L'ELF contient de véritables instructions Thumb et une table de vecteurs. Il attend la stabilisation de XOSC, sélectionne cette source pour `clk_ref` et configure le tick. Il émet `OK` sur UART0, démarre PWM0, positionne GPIO25, attend une alarme par polling, stocke le compteur à `0x20000000`, puis s'arrête sur `BKPT #3`. Utiliser F10 pour les instructions ou F5 pour atteindre cet arrêt. Une variante `--chip rp2040` est disponible dans le générateur.
 
 Cette image est un exemple de démarrage direct pour le débogueur ; elle n'est pas fournie comme une image UF2/Pico SDK amorçable sur carte. Le test `elf_peripheral_boot` vérifie son chargement et son exécution sur les deux profils. Le test GUI peut aussi vérifier sa sortie UART et l'injection RX :
 
@@ -48,14 +48,28 @@ Le bouton **Registres** revient à la liste. Le filtre accepte un nom, une adres
 
 | Bloc | Couverture fonctionnelle | Limites principales |
 |---|---|---|
-| TIMER0/TIMER1 RP2350 | Compteurs indépendants, alarmes, IRQ0..7, PAUSE, LOCKED, SOURCE, alias RW | Tick et clk_sys virtuels ; pas de bloc TICKS/arbre d'horloge |
+| TIMER0/TIMER1 RP2350 | Compteurs indépendants, alarmes, IRQ0..7, PAUSE, LOCKED, SOURCE, alias RW | Sources TICKS et clk_sys virtuelles |
+| TICKS RP2350 | Six générateurs cadencés par `clk_ref`, CTRL/CYCLES/COUNT, alias RW, sorties vers TIMER0/1 et SysTick | Décomptes WATCHDOG et RISCV consultables |
+| ROSC / XOSC / CLOCKS | Registres des oscillateurs, délai `XOSC.STARTUP`, `CLK_REF_CTRL/DIV/SELECTED` et alias RW | ROSC à 12 MHz virtuels avec son diviseur initial. Quartz virtuel à 12 MHz. PLL, sources auxiliaires et routage de réveil matériel hors couverture. |
 | UART0/UART1, deux puces | FIFO RX/TX, états, seuils et IRQ, loopback interne, injection RX, capture TX, dépassement RX, timeout virtuel | Pas de baud physique, pinmux, modem, IrDA, DMA ni simulation complète des erreurs de trame ; saturation TX provoque un arrêt explicite |
 | SPI0/SPI1, deux puces | FIFO 8 mots, maître Motorola 4–16 bits, loopback, masques/états IRQ, overflow et timeout virtuel | Pas d'esclave externe, mode esclave, DMA ni signal électrique ; émission hors loopback refusée |
 | PWM, deux puces | 8/12 slices, compteur/diviseur fractionnaire ≥1, phase correcte, CC/TOP bufferisés, wrap, masques/forçages IRQ, activation groupée | Pas de broches, DREQ, entrée B, ajustements PH_ADV/PH_RET ni diviseurs spéciaux <1 ; CC est mémorisé sans forme d'onde externe |
 | RESETS | Registres RESET/WDSEL/RESET_DONE, alias, remise à zéro et maintien en reset des modèles timer/UART/SPI/PWM | Complétion immédiate, état initial du démarrage direct ; ne modélise pas le reset global, les domaines d'alimentation ou les blocs absents |
 | SIO RP2350 | Latches GPIO_OUT/OE bas/hauts et SET/CLR/XOR aux adresses propres au Pico 2 ; CPUID/FIFO/spinlocks conservés | Pas d'entrées électriques, pinmux, GPIO sécurisés/non sécurisés, interpolateurs ni doorbells |
-| PPB RP2350 | SysTick virtuel, VTOR, banques NVIC enable/pending pour IRQ0..51, registres distincts par cœur | Pas de priorités, préemption, TrustZone ni **entrée/retour d'exception M33** ; une IRQ prise arrête explicitement le moteur |
-| WATCHDOG | SCRATCH0..7 et alias RW | Pas de compteur/expiration/reset watchdog ; le restart du débogueur réinitialise aussi les scratch |
+| PPB RP2350 | SysTick virtuel, VTOR, banques NVIC enable/pending pour IRQ0..51, registres distincts par cœur | Entrée et retour pour TIMER0/1 et SysTick, priorités fixes, cadre de base sans préemption imbriquée ni transitions TrustZone |
+| WATCHDOG | SCRATCH0..7 et alias RW, `TICK` sur RP2040 pour TIMER et SysTick | Expiration/reset watchdog hors couverture. Le redémarrage du débogueur réinitialise aussi les scratch. |
+
+### Activer un timer sur Pico 2
+
+Pour cadencer le timer avec le quartz, régler `XOSC.STARTUP`, écrire `0xFABAA0` dans `XOSC.CTRL` et attendre `XOSC.STATUS.STABLE`. Écrire `2` dans `CLOCKS.CLK_REF_CTRL.SRC` et attendre `CLK_REF_SELECTED == 4`. Avec `CLK_REF_DIV.INT = 1`, la référence reste à 12 MHz virtuels. Au démarrage direct, ROSC fournit déjà une référence virtuelle de 12 MHz avec son diviseur initial.
+
+1. Libérer `TIMER0` ou `TIMER1` dans `RESETS.RESET` (bits 23 et 24).
+2. Avec `TIMERx.SOURCE = 0`, écrire `12` dans `TICKS.TIMERx_CYCLES`, puis activer `TICKS.TIMERx_CTRL.ENABLE`. Le générateur démarre désactivé et produit un tick par microseconde virtuelle avec ce réglage.
+3. Écrire dans `ALARMn` la valeur cible des 32 bits bas du compteur. Pour du polling, attendre le bit `n` dans `INTR`. Pour une interruption, ajouter le handler à la table pointée par `VTOR`, activer le bit `n` dans `TIMERx.INTE` et l’IRQ `4 × x + n` dans le NVIC du cœur voulu. Acquitter l’alarme en écrivant `1 << n` dans `TIMERx.INTR`.
+
+Pour exécuter ce code C dans l’émulateur, utiliser la cible Thumb commune (`-mcpu=cortex-m0plus -mthumb`) du modèle de projet bare metal. Cette option s’applique aussi au handler. Le choix de la carte dans le débogueur reste Pico 2 ou Pico 2 W pour accéder aux registres RP2350.
+
+Sur Pico ou Pico W, la même chaîne utilise `WATCHDOG.TICK`. Écrire `0x20C` pour activer le générateur avec 12 cycles par tick. Le mode ELF direct préconfigure ce réglage pour les programmes qui libèrent le timer sans initialiser le tick. Le champ `CLK_REF_DIV.INT` commence au bit 8 sur RP2040 et au bit 16 sur RP2350.
 
 Le modèle UART mémorise les interruptions de seuil lors d'un franchissement ; activer un UART vide ne fabrique pas d'IRQ TX. Les acquittements et les lectures CPU sont séparés de l'inspection. Les timeout série sont exprimés en quanta du moteur, pas en périodes de bits.
 

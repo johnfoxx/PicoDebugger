@@ -23,12 +23,172 @@ void timer2350() {
     t.reset(); check(t.read(0x34, true) == 0 && t.read(0x28, true) == 0, "Peripheral reset releases LOCKED");
     Memory m(Chip::RP2350);
     m.write(0x40023000, (1u << 23) | (1u << 24), 4);
+    for (const uint32_t control : {0x40108018u, 0x40108024u}) {
+        m.write(control + 4, 12, 4);
+        m.write(control, 1, 4);
+    }
     m.write(0x400b0010, 3, 4); m.write(0x400b0040, 1, 4);
     m.write(0x400b8014, 4, 4); m.write(0x400b8040, 2, 4);
     m.write(0x400b0030, 1, 4); m.advanceTime(4);
     check(m.peek(0x400b0028, 4) == 0 && m.peek(0x400b8028, 4) == 4, "Independent RP2350 timers/pause");
     check((m.system(0).pending & 0x21u) == 0x20u && (m.system(1).pending & 0x20u), "TIMER1 IRQ1 maps to line5 on both cores");
     m.write(0x400b0030, 0, 4); m.advanceTime(3); check(m.system(0).pending & 1, "TIMER0 IRQ0 mapping");
+}
+void referenceClockTests() {
+    for (const auto chip : {Chip::RP2040, Chip::RP2350}) {
+        Memory m(chip);
+        const bool pico2 = chip == Chip::RP2350;
+        const uint32_t rosc = pico2 ? 0x400e8000u : 0x40060000u;
+        const uint32_t roscDiv = rosc + (pico2 ? 0x14u : 0x10u);
+        const uint32_t roscStatus = rosc + (pico2 ? 0x1cu : 0x18u);
+        const uint32_t xosc = pico2 ? 0x40048000u : 0x40024000u;
+        const uint32_t clocks = pico2 ? 0x40010000u : 0x40008000u;
+        const uint32_t timer = pico2 ? 0x400b0000u : 0x40054000u;
+        const uint32_t tick = pico2 ? 0x40108018u : 0x4005802cu;
+        const uint32_t enable = pico2 ? 1u : 0x200u;
+        const uint32_t running = pico2 ? 2u : 0x400u;
+        check(m.peek(clocks + 0x38, 4) == 1 && m.peek(roscStatus, 4) == 0x80011000 && m.peek(xosc + 4, 4) == 0,
+              "ROSC provides clk_ref at reset and XOSC is off");
+        m.write(pico2 ? 0x40023000u : 0x4000f000u, 1u << (pico2 ? 23 : 21), 4);
+        if (pico2) m.write(tick + 4, 12, 4);
+        m.write(tick, pico2 ? enable : enable | 12u, 4);
+        m.write(roscDiv, pico2 ? 0xaa40u : 0xaa0u, 4); // Twice the ROSC reset divisor.
+        m.advanceTime(2);
+        check(m.peek(timer + 0x28, 4) == 1, "ROSC divider changes the emitted timer tick rate");
+        m.write(rosc, 0xd1eaa0u, 4);
+        m.advanceTime(4);
+        check(m.peek(clocks + 0x38, 4) == 0 && !(m.peek(tick, 4) & running) && m.peek(timer + 0x28, 4) == 1,
+              "Stopping the selected oscillator stalls the reference and tick");
+
+        m.write(xosc, 0xaa0, 4);
+        m.write(xosc + 0x0c, 1, 4);
+        m.write(xosc + 0x2000, 0xfab000, 4);
+        m.write(clocks + 0x2030, 2, 4);
+        m.write(clocks + 0x34, 2u << (pico2 ? 16 : 8), 4);
+        m.write(timer + 0x10, 2, 4);
+        m.advanceTime(21); // 252 of the required 256 crystal cycles.
+        check(m.peek(xosc + 4, 4) == 0x1000 && m.peek(clocks + 0x38, 4) == 0 &&
+              m.hasScheduledPeripheralEvent() && m.peek(timer + 0x28, 4) == 1,
+              "XOSC startup delays tick delivery without making an armed alarm unschedulable");
+        m.advanceTime(3); // 32 stable cycles, divided by two, delivers one tick.
+        check(m.peek(xosc + 4, 4) == 0x80001000 && m.peek(clocks + 0x38, 4) == 4 && (m.peek(tick, 4) & running),
+              "Stable XOSC becomes the active tick source");
+        check(m.peek(timer + 0x28, 4) == 2 && m.peek(timer + (pico2 ? 0x3c : 0x34), 4) == 1,
+              "Ticks from divided XOSC fire the alarm");
+        if (!pico2) {
+            m.write(0xe000e014, 1, 4);
+            m.write(0xe000e010, 3, 4);
+            m.advanceTime(4);
+            check(m.system(0).systickPending, "RP2040 WATCHDOG.TICK also drives external SysTick");
+        }
+        const auto timerBeforeStop = m.peek(timer + 0x28, 4);
+        m.write(tick + 0x3000, enable, 4);
+        m.advanceTime(8);
+        check(m.peek(timer + 0x28, 4) == timerBeforeStop, "Disabling tick generation freezes the timer with an active reference");
+        m.write(xosc + 8, 0, 4);
+        check(m.peek(xosc + 4, 4) & (1u << 24), "Invalid XOSC command latches BADWRITE");
+        m.write(xosc + 4, 1u << 24, 4);
+        check(!(m.peek(xosc + 4, 4) & (1u << 24)), "Writing one clears BADWRITE");
+        m.write(xosc + 8, 0x636f6d61, 4);
+        check(m.peek(clocks + 0x38, 4) == 0 && m.peek(xosc + 4, 4) == 0x1000, "Dormant XOSC stops its output");
+        m.write(xosc + 8, 0x77616b65, 4);
+        m.advanceTime(22);
+        check(m.peek(clocks + 0x38, 4) == 4, "Waking XOSC restores the reference after startup");
+        m.clear();
+        check(m.peek(clocks + 0x38, 4) == 1 && !(m.peek(xosc + 4, 4) & (1u << 31)), "Reset restores the ROSC clock path");
+    }
+}
+void ticks2350() {
+    Memory m(Chip::RP2350);
+    constexpr uint32_t base = 0x40108000, timer0 = base + 0x18, timer1 = base + 0x24;
+    m.write(0x40023000, (1u << 23) | (1u << 24), 4);
+    for (unsigned i = 0; i < 18; ++i) check(m.peek(base + i * 4, 4) == 0, "TICKS reset registers");
+    m.advanceTime(5);
+    check(m.peek(0x400b0028, 4) == 0 && m.peek(0x400b8028, 4) == 0, "Released timers wait for their ticks");
+    m.write(timer0 + 4, 0xfffffe18u, 4); // 24 reference cycles per tick.
+    m.write(timer0 + 0x2000, 1, 4);
+    m.write(timer1 + 4, 5, 4);
+    m.write(timer1, 3, 4);
+    m.advanceTime(1);
+    check(m.peek(timer0, 4) == 3 && m.peek(timer0 + 8, 4) == 12, "TICKS divider countdown and RUNNING flag");
+    check(m.peek(timer1 + 0x1008, 4) == 3 && m.peek(0x400b8028, 4) == 2, "Independent divider preserves fractional phase");
+    m.write(timer0 + 0x1000, 2, 4);
+    check(m.peek(timer0, 4) == 3, "RUNNING is read-only through aliases");
+    unsupported([&] { m.write(timer0 + 0x3008, 1, 4); });
+    unsupported([&] { m.peek(base + 0x48, 4); });
+    m.advanceTime(1);
+    check(m.peek(0x400b0028, 4) == 1 && m.peek(0x400b8028, 4) == 4, "Each timer advances by its own emitted ticks");
+    m.write(timer0 + 0x3000, 1, 4);
+    m.write(0x400b0038, 1, 4);
+    m.advanceTime(4);
+    check(m.peek(timer0, 4) == 0 && m.peek(0x400b0028, 4) == 5, "clk_sys bypasses a disabled generator");
+    m.write(0x40022000, 1u << 24, 4);
+    check(m.peek(timer1, 4) == 3 && m.peek(0x400b8028, 4) == 0, "Timer reset is independent from TICKS");
+    m.write(base + 4, 6, 4);
+    m.write(base, 1, 4);
+    for (unsigned core = 0; core < 2; ++core) {
+        m.write(0xe000e014, 1, 4, core);
+        m.write(0xe000e010, 3, 4, core);
+    }
+    m.advanceTime(1);
+    check(m.system(0).systickPending && !m.system(1).systickPending, "PROC0 feeds only core 0 external SysTick");
+    m.clear();
+    check(m.peek(timer1, 4) == 0 && m.peek(timer1 + 4, 4) == 0, "Session reset restores TICKS defaults");
+
+    Debugger d(Chip::RP2350);
+    d.loadImage(demoImage());
+    d.memory.write(base + 4, 6, 4);
+    d.memory.write(base, 1, 4);
+    d.memory.write(0xe000e014, 1, 4);
+    d.memory.write(0xe000e010, 3, 4);
+    d.advanceTime(1);
+    d.step(0);
+    check((d.cpus[0].xpsr & 0x1ffu) == 15, "External SysTick enters the M33 handler");
+    d.memory.write(0xe000e010, 0, 4);
+    d.step(0); // BKPT in the demo handler.
+    d.step(0); // BX LR.
+    check(!d.cpus[0].handlerMode() && d.cpus[0].r[15] == 0x10000200, "SysTick returns to the interrupted code");
+}
+
+void timerInterrupt2350() {
+    for (unsigned timer = 0; timer < 2; ++timer) {
+        Debugger d(Chip::RP2350);
+        d.loadImage(demoImage());
+        auto& m = d.memory;
+        auto& cpu = d.cpus[0];
+        const uint32_t base = 0x400b0000u + timer * 0x8000u;
+        const uint32_t control = 0x40108018u + timer * 12u;
+        const unsigned alarm = timer ? 3u : 0u;
+        const unsigned irq = timer * 4u + alarm;
+        const uint32_t ack = base + 0x3cu;
+        m.load(0x10000100 + (16 + irq) * 4, {0x61, 0x02, 0x00, 0x10}); // Vector -> Thumb handler.
+        m.load(0x10000200, {0x30, 0xbf, 0x00, 0xbe}); // WFI; BKPT.
+        m.load(0x10000260, {0x01, 0x48, uint8_t(1u << alarm), 0x21, 0x01, 0x60, 0x70, 0x47,
+                           uint8_t(ack), uint8_t(ack >> 8), uint8_t(ack >> 16), uint8_t(ack >> 24)}); // Acknowledge INTR; BX LR.
+        if (timer) {
+            cpu.psp = cpu.r[13] = 0x20040104;
+            cpu.control = 2;
+        }
+        const auto sp = cpu.r[13];
+        m.write(0x40023000, 1u << (23 + timer), 4);
+        m.write(0xe000e100, 1u << irq, 4);
+        m.write(base + 0x2040, 1u << alarm, 4); // INTE via SET alias.
+        m.write(base + 0x10 + alarm * 4, 4, 4);
+        check(d.run(20).kind == StopKind::Idle && cpu.sleeping, "WFI remains idle with an armed alarm and a disabled tick");
+        m.write(control + 4, 24, 4);
+        m.write(control, 1, 4);
+        if (timer == 0) {
+            d.advanceTime(8);
+            check((m.system(0).pending & (1u << irq)) && cpu.sleeping, "Frozen advance pends the alarm without taking it");
+            d.step(0);
+            check((cpu.xpsr & 0x1ffu) == 16u + irq && cpu.r[14] == 0xfffffff9u && m.system(0).active == (1u << irq),
+                  "M33 takes timer IRQ with the correct vector, active bit and EXC_RETURN");
+        }
+        check(d.run(100).kind == StopKind::Breakpoint && cpu.r[15] == 0x10000204, "Timer IRQ wakes WFI and returns to the interrupted firmware");
+        check(cpu.r[13] == sp && !cpu.handlerMode() && m.system(0).active == 0 && !(m.system(0).pending & (1u << irq)),
+              "M33 exception return restores the interrupted stack and NVIC state");
+        check(m.peek(ack, 4) == 0 && m.peek(base + 0x20, 4) == 0, "Handler acknowledges the fired, auto-disarmed alarm");
+    }
 }
 void onboardLedTests() {
     constexpr uint32_t ledMask = 1u << 25;
@@ -225,6 +385,6 @@ void busTests() {
 }
 }
 int main() {
-    try { timer2350(); onboardLedTests(); uartTests(); spiTests(); pwmTests(); busTests(); std::cout << checks << " device checks passed\n"; }
+    try { timer2350(); referenceClockTests(); ticks2350(); timerInterrupt2350(); onboardLedTests(); uartTests(); spiTests(); pwmTests(); busTests(); std::cout << checks << " device checks passed\n"; }
     catch (const std::exception& e) { std::cerr << "FAIL: " << e.what() << '\n'; return 1; }
 }

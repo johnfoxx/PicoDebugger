@@ -1,7 +1,9 @@
 #pragma once
 #include "picodbg/serial.hpp"
 #include "picodbg/timer.hpp"
+#include "picodbg/ticks.hpp"
 #include "picodbg/pwm.hpp"
+#include "picodbg/reference_clock.hpp"
 #include <array>
 
 namespace picodbg {
@@ -14,7 +16,8 @@ public:
     bool handles(uint32_t address) const;
     uint32_t read(uint32_t address, bool inspect);
     void write(uint32_t address, uint32_t value);
-    void advance(uint64_t quanta);
+    std::array<uint64_t, 2> advance(uint64_t quanta);
+    bool processorTickRunning(unsigned core) const;
     uint64_t interrupts(unsigned core) const;
     bool hasEvents() const;
     bool receiveUart(unsigned index, uint8_t byte);
@@ -22,7 +25,10 @@ public:
     bool gpio25High() const;
 private:
     Chip chip_;
+    ReferenceClock referenceClock_;
     std::array<Timer, 2> timers_;
+    std::array<TickGenerator, TickGenerator::channelCount> ticks_{};
+    TickGenerator watchdogTick_;
     std::array<Uart, 2> uarts_;
     std::array<Spi, 2> spis_;
     Pwm pwm_;

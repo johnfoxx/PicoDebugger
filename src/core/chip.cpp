@@ -56,19 +56,21 @@ ChipDescription describe(Chip chip) {
         d.regions.push_back({0xe0080000, 0xe0090000ull, "EPPB", "MMIO", "Non émulé"});
     }
     d.regions.push_back({0xd0000000, 0xd0001000ull, "SIO / accès propre au cœur", "MMIO", "CPUID, FIFO, spinlocks ; GPIO sortie RP2040"});
-    d.regions.push_back({0xe0000000, pico2 ? 0xe0020000ull : 0xe0100000ull, "PPB / NVIC / SysTick / SCB (par cœur)", "MMIO", "Sous-ensemble ; RP2350 : non émulé"});
+    d.regions.push_back({0xe0000000, pico2 ? 0xe0020000ull : 0xe0100000ull, "PPB / NVIC / SysTick / SCB (par cœur)", "MMIO", "SysTick, NVIC et VTOR partiels"});
     if (pico2) d.regions.push_back({0xe0020000, 0xe0040000ull, "PPB_NONSEC", "MMIO", "Alias non sécurisé ; non émulé"});
     for (auto& region : d.regions) {
         if (region.name == "TIMER" || region.name == "TIMER0" || region.name == "TIMER1") region.coverage = "Timer 64 bits, alarmes/IRQ ; temps virtuel";
+        if (region.name == "TICKS") region.coverage = "Six générateurs, horloge de référence virtuelle ; TIMER0/1 et SysTick";
+        if (region.name == "ROSC" || region.name == "XOSC") region.coverage = "Oscillateur virtuel relié à clk_ref";
+        if (region.name == "CLOCKS") region.coverage = "Partiel : sélection et diviseur de clk_ref";
         if (region.name == "UART0" || region.name == "UART1") region.coverage = "PL011 partiel : FIFO RX/TX, IRQ, loopback ; temps virtuel";
         if (region.name == "SPI0" || region.name == "SPI1") region.coverage = "PL022 partiel : FIFO, loopback interne, IRQ ; pas d'esclave externe";
         if (region.name == "PWM") region.coverage = "Compteurs, diviseur, wrap/IRQ ; pas de GPIO/DREQ";
         if (region.name == "IO_BANK0") region.coverage = "Partiel : contrôle et état numérique des GPIO";
         if (region.name == "PADS_BANK0") region.coverage = "Partiel : configuration des pads GPIO";
         if (region.name == "RESETS") region.coverage = "Lignes actives au démarrage, libération immédiate des blocs sélectionnés";
-        if (region.name == "WATCHDOG") region.coverage = "SCRATCH0..7 uniquement ; compteur/reset non émulés";
+        if (region.name == "WATCHDOG") region.coverage = pico2 ? "SCRATCH0..7 ; compteur/reset non émulés" : "SCRATCH0..7 et TICK";
         if (region.begin == 0xd0000000) region.coverage = "CPUID, FIFO, spinlocks et latches GPIO";
-        if (region.begin == 0xe0000000) region.coverage = "SysTick, NVIC enable/pending ; RP2350 : exceptions non émulées";
     }
     std::sort(d.regions.begin(), d.regions.end(), [](const Region& a, const Region& b) { return a.begin < b.begin; });
     return d;
@@ -90,7 +92,7 @@ std::vector<PeripheralRegister> inspectableRegisters(Chip chip) {
     if (chip == Chip::RP2350) {
         registers.push_back({0xd0000014, "SIO.GPIO_HI_OUT", "GPIO32..47, QSPI/USB latches ; pas de sécurité/pinmux"});
         registers.push_back({0xd0000034, "SIO.GPIO_HI_OE", "Output enable haut"});
-        registers.push_back({0xe000e104, "NVIC.ISER1", "Interruptions 32..51 activées ; entrée d'exception M33 non émulée"});
+        registers.push_back({0xe000e104, "NVIC.ISER1", "Interruptions 32..51 activées ; handlers émulés pour les IRQ TIMER0/1 uniquement"});
         registers.push_back({0xe000e204, "NVIC.ISPR1", "Interruptions 32..51 en attente"});
     }
     registers.push_back({0xe000e010, "SysTick.CSR", "Inspection sans effacer COUNTFLAG ; temps virtuel"});

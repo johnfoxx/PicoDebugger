@@ -23,6 +23,9 @@ void peripherals(Debugger& d) {
     check(stop.kind == StopKind::Breakpoint && stop.message == "BKPT 3",
           "Expected BKPT 3, got " + stopName(stop.kind) + ": " + stop.message);
     const bool pico2 = d.board().chip == Chip::RP2350;
+    expect(d, pico2 ? "read32(0x40048004)" : "read32(0x40024004)", 0x80001000);
+    expect(d, pico2 ? "read32(0x40010038)" : "read32(0x40008038)", 4);
+    expect(d, pico2 ? "read32(0x40108018)" : "read32(0x4005802c) & 0x7ff", pico2 ? 3u : 0x60cu);
     expect(d, "read32(0xd0000010)", 0x02000000);
     check(d.onboardLed() == LedState::On, "Firmware GPIO configuration turns on the onboard LED");
     expect(d, pico2 ? "read32(0x400b003c)" : "read32(0x40054034)", 1);

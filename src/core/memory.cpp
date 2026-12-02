@@ -12,6 +12,21 @@ uint32_t unpack(const std::vector<uint8_t>& data, size_t at, unsigned size) {
     for (unsigned i = 0; i < size; ++i) result |= uint32_t(data.at(at + i)) << (i * 8);
     return result;
 }
+void advanceSysTick(SystemRegisters& state, uint64_t ticks) {
+    if (!ticks) return;
+    const uint64_t untilZero = state.systickValue ? state.systickValue : state.systickLoad + 1u;
+    if (ticks < untilZero) {
+        state.systickValue = static_cast<uint32_t>(untilZero - ticks);
+        return;
+    }
+    if (state.systickValue || state.systickLoad) {
+        state.systickCountFlag = true;
+        if (state.systickCtrl & 2u) state.systickPending = true;
+    }
+    const auto period = state.systickLoad + 1u;
+    const auto elapsed = static_cast<uint32_t>((ticks - untilZero) % period);
+    state.systickValue = elapsed ? period - elapsed : 0;
+}
 }
 Memory::Memory(Chip chip) : description_(describe(chip)), ram_(description_.ramSize), flash_(description_.flashSize, 0xff), peripherals_(chip) { clear(); }
 void Memory::clear() {
@@ -168,7 +183,6 @@ void Memory::writeDevice(uint32_t address, uint32_t value, unsigned core) {
     {
         switch (address) {
         case 0xe000e010:
-            if ((value & 1u) && !(value & 4u)) throw Error(ErrorKind::Unsupported, "Horloge SysTick externe non émulée", address);
             s.systickCtrl = value & 7u; return;
         case 0xe000e014: s.systickLoad = value & 0xffffffu; return;
         case 0xe000e018: s.systickValue = 0; s.systickCountFlag = false; return;
@@ -188,15 +202,18 @@ void Memory::tick(unsigned core) {
     if (!fifo_[core].empty() || fifoErrors_[core])
         s.pending |= (uint64_t(1) << (description_.chip == Chip::RP2040 ? 15u + core : 25u)) & ~s.active;
     s.pending |= peripherals_.interrupts(core) & ~s.active;
-    if (!(s.systickCtrl & 1u)) return;
-    if (s.systickValue == 0) s.systickValue = s.systickLoad;
-    else if (--s.systickValue == 0) {
-        s.systickCountFlag = true;
-        if (s.systickCtrl & 2u) s.systickPending = true;
-    }
+    if ((s.systickCtrl & 5u) == 5u) advanceSysTick(s, 1);
 }
 void Memory::advanceTime(uint64_t virtualMicroseconds) {
-    peripherals_.advance(virtualMicroseconds); updateInterrupts();
+    constexpr auto maxSlice = std::numeric_limits<uint64_t>::max() / ReferenceClock::maxCyclesPerMicrosecond;
+    while (virtualMicroseconds) {
+        const auto slice = std::min(virtualMicroseconds, maxSlice);
+        const auto ticks = peripherals_.advance(slice);
+        for (unsigned core = 0; core < system_.size(); ++core)
+            if ((system_[core].systickCtrl & 5u) == 1u) advanceSysTick(system_[core], ticks[core]);
+        virtualMicroseconds -= slice;
+    }
+    updateInterrupts();
 }
 void Memory::updateInterrupts() {
     for (unsigned core = 0; core < system_.size(); ++core) {
@@ -205,6 +222,10 @@ void Memory::updateInterrupts() {
     }
 }
 bool Memory::hasScheduledPeripheralEvent() const { return peripherals_.hasEvents(); }
+bool Memory::hasScheduledSysTick(unsigned core) const {
+    const auto& s = system_.at(core);
+    return (s.systickCtrl & 1u) && ((s.systickCtrl & 4u) || peripherals_.processorTickRunning(core));
+}
 bool Memory::receiveUart(unsigned index, uint8_t byte) {
     const bool accepted = peripherals_.receiveUart(index, byte); updateInterrupts(); return accepted;
 }

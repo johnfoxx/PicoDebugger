@@ -161,7 +161,7 @@ Stop Debugger::run(size_t budget) {
         bool idle = !memory.hasScheduledPeripheralEvent();
         for (unsigned i = 0; i < 2; ++i) {
             const auto& c = cpus[i]; const auto& s = memory.system(i);
-            if (!c.held && !c.lockup && (!c.sleeping || c.event || s.systickPending || (s.enabled & s.pending) || (s.systickCtrl & 1u))) idle = false;
+            if (!c.held && !c.lockup && (!c.sleeping || c.event || s.systickPending || (s.enabled & s.pending) || memory.hasScheduledSysTick(i))) idle = false;
         }
         if (idle) { stop.kind = StopKind::Idle; stop.message = "Cœurs endormis ; aucune source d'événement modélisée active"; return stop; }
     }

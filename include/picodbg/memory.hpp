@@ -29,6 +29,7 @@ public:
     void tick(unsigned core);
     void advanceTime(uint64_t virtualMicroseconds);
     bool hasScheduledPeripheralEvent() const;
+    bool hasScheduledSysTick(unsigned core) const;
     bool receiveUart(unsigned index, uint8_t byte);
     const std::string& uartOutput(unsigned index) const { return peripherals_.uartOutput(index); }
     bool gpio25High() const { return peripherals_.gpio25High(); }

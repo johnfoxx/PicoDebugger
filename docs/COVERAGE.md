@@ -4,7 +4,7 @@ Pour le **mode réel SWD**, voir [connexion et usage de la Debug Probe](HARDWARE
 
 L'objectif initial est un débogueur complet, fiable sur le matériel réel. **Cette première implémentation ne satisfait pas encore cet objectif de fidélité complète.** La présence d'un périphérique dans la cartographie n'implique pas son émulation.
 
-Le profil Pico 2 réutilise actuellement le moteur Thumb du RP2040 avec quelques extensions (MOVW/MOVT, CBZ/CBNZ). Ce n'est pas un moteur ARMv8-M complet. Les ajouts de timers, UART, SPI, PWM et de descriptions de registres ne complètent ni Thumb-2 ni la gestion des exceptions M33 : une IRQ visible en attente ne signifie pas que son handler peut s'exécuter. Depuis v0.3.0, **les deux profils portent le libellé « partiel »** ; l'ancienne mention « expérimental » limitée au Pico 2 ne signifiait pas que le Pico 1 était complet. Le dialogue **Aide → Couverture et limites** explicite les différences.
+Le profil Pico 2 réutilise le moteur Thumb du RP2040 avec quelques extensions (MOVW/MOVT, CBZ/CBNZ). Sur Cortex-M33, les handlers d’alarmes TIMER0/1 et SysTick s’exécutent avec un cadre d’exception de base. Les deux profils portent le libellé « partiel ». Le dialogue **Aide → Couverture et limites** explicite les différences.
 
 | Élément | RP2040 | RP2350 ARM |
 |---|---|---|
@@ -16,19 +16,21 @@ Le profil Pico 2 réutilise actuellement le moteur Thumb du RP2040 avec quelques
 | Instructions 32 bits | BL, MRS/MSR partiels, barrières | Idem + MOVW/MOVT |
 | ARMv8-M, sécurité, TrustZone, MPU | Non modélisé | Non |
 | FPU, DSP, accès exclusifs, division | Non | Non |
-| HardFault, SVC, cadre d'exception | Modèle de base MSP/PSP | Refus explicite |
-| NVIC | Enable/pending, priorités fixes | Deux banques, IRQ0..51 ; entrée d'exception refusée |
-| SysTick | Temps virtuel, horloge CPU uniquement | Compteur/état virtuel ; entrée d'exception refusée |
+| HardFault, SVC, cadre d'exception | Modèle de base MSP/PSP | Cadre MSP/PSP pour TIMER0/1 et SysTick ; HardFault/SVC hors couverture |
+| NVIC | Enable/pending, priorités fixes | Deux banques pour IRQ0..51 ; exécution des IRQ0..7, priorités fixes |
+| SysTick | Horloge CPU virtuelle ou WATCHDOG.TICK | Horloge CPU ou générateur TICKS PROCx ; exception émulée |
 | SIO CPUID/FIFO/spinlocks | Oui ; IRQ FIFO modélisées | Oui ; IRQ FIFO en attente, pas d'entrée M33 |
 | SIO GPIO OUT/OE et SET/CLR/XOR | Latches de sortie uniquement | Latches bas/hauts aux adresses RP2350 |
 | GPIO du banc 0 | Contrôle, pads, niveaux SIO et IRQ | Idem, avec isolation des pads |
 | Timer | Compteur 64 bits, quatre alarmes/IRQ ; temps virtuel | TIMER0/1 indépendants, LOCKED/SOURCE, alarmes/IRQ ; temps virtuel |
+| TICKS | Sans objet | Six générateurs avec CTRL/CYCLES/COUNT ; sorties TIMER0/1 et SysTick |
+| ROSC / XOSC / CLOCKS | Oscillateurs virtuels, délai XOSC, sélection et division de `clk_ref` | Idem, registres propres au RP2350 |
 | UART0/1 | FIFO, loopback, TX/RX, IRQ et timeout virtuel | Idem, IRQ33/34 |
 | SPI0/1 | Maître loopback, FIFO et IRQ | Idem, IRQ31/32 |
 | PWM | 8 slices, compteurs/diviseur/wrap/IRQ | 12 slices, deux lignes IRQ |
 | RESETS | Reset des modèles présents, complétion immédiate | Idem, bits propres au RP2350 |
-| WATCHDOG | SCRATCH0..7 uniquement | SCRATCH0..7 uniquement |
-| I2C/clocks/PIO/DMA/USB/ADC | Non | Non |
+| WATCHDOG | SCRATCH0..7 et TICK | SCRATCH0..7 uniquement |
+| I2C/PLL/PIO/DMA/USB/ADC | Non | Non |
 | Cache, contrôleur XIP, programmation Flash | Non | Non |
 | RISC-V Hazard3 | Sans objet | Non |
 | UF2/BIN/DWARF/démanglage C++ | Non ; ELF32 ARM + symboles | Idem |
@@ -47,7 +49,7 @@ Les priorités configurables, NMI, PendSV, tail-chaining, late arrival et tous l
 
 ## Temps, multicœur et observation
 
-`run` alterne les cœurs démarrés, un pas à la fois. Ce choix est reproductible, sans représenter les cycles CPU, les arbitrages du bus ni tous les entrelacements. SysTick avance d'un quantum par pas du moteur. Le timer RP2040 avance d'une microseconde **virtuelle par quantum global**, y compris pendant l'attente `WFI`/`WFE` si une alarme est programmée. Il n'avance pas lors d'une lecture de la GUI ni pendant une pause du débogueur. Les périphériques externes absents ne produisent aucun événement.
+`run` alterne les cœurs démarrés, un pas à la fois. Chaque pas représente une microseconde virtuelle et les générateurs de ticks suivent leurs sources et diviseurs. Une alarme alimentée peut faire avancer le temps pendant l’attente `WFI`/`WFE`. L’inspection et la pause hôte figent le temps virtuel.
 
 Le cœur 1 commence retenu et doit être lancé explicitement avec une entrée et un SP. Le protocole ROM/FIFO de lancement n'est pas remplacé par une heuristique. Les deux cœurs partagent la SRAM ; leurs registres système sont distincts.
 
@@ -63,11 +65,11 @@ Le module `Timer` couvre les registres de `0x40054000` à `0x40054040` : écritu
 
 Les quatre lignes IRQ alimentent les deux contextes NVIC. Un niveau maintenu ne recrée pas une interruption en attente pendant son propre handler ; il est réévalué au retour. Le modèle d'IRQ conserve les limites du NVIC actuel : priorités fixes, pas de préemption externe imbriquée ni de synchronisation cycle par cycle.
 
-La source watchdog/horloges n'est **pas** émulée : le timer avance sans initialisation du tick matériel. DBGPAUSE accepte les bits documentés et le module peut recevoir un masque de cœurs arrêtés, mais l'ordonnanceur n'émule pas les signaux de debug matériel. La pause hôte fige tout le temps virtuel. La commande explicite d’avance avec CPU figés continue les périphériques et SysTick sans simuler un arrêt de debug matériel : les bits DBGPAUSE ne sont donc pas invoqués par ce mode. Voir [VIRTUAL_TIME.md](VIRTUAL_TIME.md). Les accès MMIO étroits, alias W1C, délais APB et comportements réservés restent hors couverture. Les tests sont fonctionnels ; pas de comparaison sur silicium effectuée.
+Le démarrage ELF direct préconfigure `WATCHDOG.TICK` sur RP2040 et laisse TICKS désactivé sur RP2350. Les deux blocs reçoivent `clk_ref`, qui suit la source ROSC ou XOSC et les diviseurs programmés. Le quartz virtuel fonctionne à 12 MHz, comme ROSC avec son diviseur initial. Les réglages analogiques de ROSC sont mémorisés pour l’inspection. `clk_sys` fournit un cycle virtuel par quantum pour `SOURCE = 1`. Un `CYCLES` nul ne produit aucun tick dans le modèle. Les générateurs WATCHDOG et RISCV du RP2350 exposent leur décompte, leurs consommateurs restant hors couverture.
 
-Le panneau **Périphériques** recense les blocs RP2040 et RP2350. Les modèles TIMER0/1, UART/SPI/PWM, RESETS, SIO/PPB et scratch WATCHDOG exposent leur état disponible. Le catalogue SVD du Pico SDK ajoute les descriptions des registres et champs en consultation. Les instructions de chargement et d’édition des champs figurent dans [BOOT_AND_PERIPHERALS.md](BOOT_AND_PERIPHERALS.md#inspection-détaillée-des-registres).
+La pause hôte fige le temps virtuel. L’avance explicite avec CPU figés continue les périphériques et SysTick sans simuler les signaux matériels utilisés par `DBGPAUSE`. Les accès MMIO étroits, alias W1C et délais APB restent hors couverture. Voir [VIRTUAL_TIME.md](VIRTUAL_TIME.md).
 
-Les particularités RP2350, la couverture exacte de chaque nouveau modèle, le démarrage ELF direct, les fenêtres UART et la correction Wayland sont détaillés dans [BOOT_AND_PERIPHERALS.md](BOOT_AND_PERIPHERALS.md). Le CPU M33 reste incomplet : rendre une IRQ visible dans NVIC ne rend pas son handler exécutable.
+Le panneau **Périphériques** expose les registres et les bits de TICKS ainsi que l’état des timers. Les étapes de configuration d’une alarme figurent dans [BOOT_AND_PERIPHERALS.md](BOOT_AND_PERIPHERALS.md#activer-un-timer-sur-pico-2).
 
 Les bases proviennent des références officielles figées dans [REFERENCES.md](REFERENCES.md). La cartographie présente des fenêtres de décodage, parfois avec des réserves ; elle ne certifie pas la validité de chaque adresse. Les changements de valeur sont surlignés entre rafraîchissements cohérents.
 

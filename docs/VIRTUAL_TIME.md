@@ -12,10 +12,11 @@ Les mises à jour sont faites par tranches courtes sur la boucle Qt : la fenêtr
 ## Exemple avec un timer
 
 1. Charger l'exemple intégré et faire **Ctrl+R**.
-2. Ouvrir **Ctrl+Maj+I**, choisir **TIMER** sur Pico/Pico W ou **TIMER0** sur Pico 2/Pico 2 W. Filtrer les registres sur `TIMERAWL`.
-3. Dans **Ctrl+6**, saisir `25`, choisir `µs` et **CPU figés · périphériques seuls**, puis **Avancer**.
-4. Le temps affiche `25 µs`, TIMERAWL vaut `0x00000019` et le PC reste `0x10000200`.
-5. Choisir **Exécuter le firmware**, durée `3 µs` : le temps atteint `28 µs`, trois instructions ont été exécutées, R0 vaut `1` et PC `0x10000206`.
+2. Ouvrir **Ctrl+Maj+I** et libérer le timer dans `RESETS.RESET`. Sur Pico/Pico W, effacer le bit `TIMER`. Sur Pico 2/Pico 2 W, effacer `TIMER0`, puis écrire `12` dans `TICKS.TIMER0_CYCLES` et activer `TICKS.TIMER0_CTRL.ENABLE`.
+3. Choisir **TIMER** sur Pico/Pico W ou **TIMER0** sur Pico 2/Pico 2 W et filtrer sur `TIMERAWL`.
+4. Dans **Ctrl+6**, saisir `25`, choisir `µs` et **CPU figés · périphériques seuls**, puis **Avancer**.
+5. Le temps affiche `25 µs`, TIMERAWL vaut `0x00000019` et le PC reste `0x10000200`.
+6. Choisir **Exécuter le firmware** pour `3 µs`. Le temps atteint `28 µs`, trois instructions ont été exécutées, R0 vaut `1` et PC `0x10000206`.
 
 L'avance avec CPU figés permet notamment d'observer une alarme programmée par le firmware sans continuer le code. Elle ne remplace pas le mode firmware pour un clignotement piloté par une boucle CPU : sans exécution, le code ne peut pas commuter sa LED.
 
@@ -26,6 +27,6 @@ L'avance avec CPU figés permet notamment d'observer une alarme programmée par 
 - L'horloge de session est distincte des registres TIMER : le firmware peut les réécrire ou les mettre en pause. L'avance respecte le registre PAUSE et les resets des périphériques.
 - Les lectures d'inspection et la pause n'avancent jamais le temps. L'avance explicite avec CPU figés utilise les mêmes quanta que l'exécution, sans simuler les signaux d'arrêt du debug matériel : DBGPAUSE n'est pas appliqué par l'ordonnanceur.
 - Il n'y a ni retour arrière, ni synchronisation avec l'heure réelle, ni facteur de vitesse matériel. Une microseconde virtuelle n'est pas une promesse d'équivalence aux cycles de l'ARM ou au débit baud.
-- Les exceptions M33 restent non émulées : voir une IRQ pendante sur Pico 2 ne garantit pas l'exécution de son handler.
+- Sur Pico 2, les handlers TIMER0/1 et SysTick s’exécutent dans le modèle Cortex-M33. La prise d’une autre exception M33 reste hors couverture.
 
 Le moteur fournit `Debugger::runFor(durée, budget)` et `Debugger::advanceTime(durée)` ; les interfaces graphiques fractionnent les longues demandes. L'avance directe est limitée à 1 000 000 µs par appel moteur et ne contourne pas un arrêt terminal.
