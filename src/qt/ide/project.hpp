@@ -9,7 +9,7 @@
 namespace picoide {
 
 struct Tools {
-    QString cmake, gcc, sdk, clangd, gdb, openocd, openocdScripts, ninja, picotool, pioasm;
+    QString cmake, gcc, sdk, clangd, rustAnalyzer, gdb, openocd, openocdScripts, ninja, picotool, pioasm;
     static Tools detect();
     QProcessEnvironment buildEnvironment() const;
 };

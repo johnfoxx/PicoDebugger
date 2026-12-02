@@ -120,6 +120,7 @@ Tools Tools::detect() {
         "arm-none-eabi-gcc"
     });
     tools.clangd = configuredTool(settings, "ide/clangd", {local("clangd"), "clangd"});
+    tools.rustAnalyzer = configuredTool(settings, "ide/rustAnalyzer", {"rust-analyzer"});
     tools.gdb = configuredTool(settings, "probe/gdb", {local("gdb"), "gdb-multiarch", "arm-none-eabi-gdb"});
     tools.openocd = configuredTool(settings, "probe/openocd", {local("openocd"), "openocd"});
     if (!tools.openocd.isEmpty() && tools.openocd == local("openocd"))

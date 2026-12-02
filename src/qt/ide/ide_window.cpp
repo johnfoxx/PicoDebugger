@@ -59,9 +59,25 @@
 #include <QVBoxLayout>
 #include <QUrl>
 #include <algorithm>
+#include <tuple>
 
 namespace picoide {
 namespace {
+constexpr auto autoIndentShortcut = "Ctrl+Shift+I";
+constexpr auto counterpartShortcut = "Alt+O";
+constexpr auto foldingShortcut = "Ctrl+Shift+L";
+struct SymbolCommand {
+    SymbolAction action;
+    const char* text;
+    const char* id;
+    const char* shortcut;
+};
+const SymbolCommand symbolCommands[] = {
+    {SymbolAction::Definition, "Suivre le symbole", "ideGoToDefinition", "F12"},
+    {SymbolAction::Declaration, "Aller à la déclaration", "ideGoToDeclaration", "Ctrl+F12"},
+    {SymbolAction::References, "Rechercher les références", "ideFindReferences", "Shift+F12"},
+    {SymbolAction::IncomingCalls, "Rechercher les appels entrants", "ideFindIncomingCalls", "Ctrl+Shift+F12"},
+};
 const std::array<picodbg::Board, 4> boards{
     picodbg::Board::Pico, picodbg::Board::PicoW, picodbg::Board::Pico2, picodbg::Board::Pico2W
 };
@@ -72,10 +88,21 @@ void populateBoards(QComboBox& box) {
 QString level(int severity) {
     if (severity == 1) return "Erreur";
     if (severity == 2) return "Avertissement";
+    if (severity == 4) return "Conseil";
     return "Information";
 }
 QString projectSettingsKey(const QString& root) {
     return "ide/projects/" + QString::fromLatin1(QCryptographicHash::hash(root.toUtf8(), QCryptographicHash::Sha256).toHex());
+}
+bool addressReference(const QString& line, const SymbolLocation& occurrence) {
+    if (occurrence.line != occurrence.endLine || occurrence.endColumn <= occurrence.column ||
+        occurrence.endColumn > line.size()) return false;
+    // clangd's index also reports explicit address-of uses in its call hierarchy.
+    // Keep uncertain sites, such as template and macro invocations.
+    static const QRegularExpression address(R"((?<!&)&\s*(?:::)?\s*(?:[\p{L}_][\p{L}\p{N}_]*\s*::\s*)*$)");
+    static const QRegularExpression endOfExpression(R"(^\s*[,;}\]]\s*)");
+    return address.match(line.left(occurrence.column)).hasMatch() &&
+        endOfExpression.match(line.mid(occurrence.endColumn)).hasMatch();
 }
 }
 
@@ -157,9 +184,9 @@ private:
 };
 
 IdeWindow::IdeWindow(MainWindow* debugger, picodbg::Board board)
-    : debugger_(debugger), tools_(Tools::detect()), language_(this), build_(this) {
+    : debugger_(debugger), tools_(Tools::detect()), language_(this), rustLanguage_(this), build_(this) {
     setObjectName("picoIdeWindow");
-    setWindowTitle("PicoDebugger — IDE C");
+    setWindowTitle("PicoDebugger — IDE");
     resize(1180, 800);
     applyPicoTheme(*this);
     setupUi();
@@ -171,17 +198,27 @@ IdeWindow::IdeWindow(MainWindow* debugger, picodbg::Board board)
     build_.finished = [this](bool success, const QString& message, const std::vector<Artifact>& artifacts) {
         buildFinished(success, message, artifacts);
     };
-    language_.status = [this](const QString& text) {
-        analysisStatus_->setText(text);
-        if (!language_.ready()) {
+    const auto bindLanguage = [this](LanguageService* service, ServerKind kind, QString* status) {
+        service->status = [this, service, kind, status](const QString& text) {
+            *status = text;
+            updateLanguageStatus();
+            if (service->ready()) return;
             for (auto& source : sources_) {
+                if (source->language.server != kind) continue;
                 source->diagnostics.clear();
                 source->editor->showProblems({});
+                source->editor->showSemanticTokens({});
             }
             refreshProblems();
-        }
+        };
+        service->diagnostics = [this](const QString& path, const QJsonArray& items) { receiveDiagnostics(path, items); };
+        service->semanticTokens = [this](const QString& path, SemanticLines lines) {
+            auto* source = findSource(path);
+            if (source && !source->sync->isActive()) source->editor->showSemanticTokens(std::move(lines));
+        };
     };
-    language_.diagnostics = [this](const QString& path, const QJsonArray& items) { receiveDiagnostics(path, items); };
+    bindLanguage(&language_, ServerKind::Clangd, &clangStatus_);
+    bindLanguage(&rustLanguage_, ServerKind::RustAnalyzer, &rustStatus_);
     statusBar()->showMessage("Créer ou ouvrir un projet CMake");
     refreshActions();
 }
@@ -212,6 +249,7 @@ MainWindow& IdeWindow::openDebugger() {
 void IdeWindow::setupUi() {
     auto* file = menuBar()->addMenu("Projet");
     auto* edit = menuBar()->addMenu("Édition");
+    navigation_ = menuBar()->addMenu("Navigation");
     auto* buildMenu = menuBar()->addMenu("Compilation");
     auto* debugMenu = menuBar()->addMenu("Débogage");
     auto* views = menuBar()->addMenu("Vues");
@@ -267,6 +305,23 @@ void IdeWindow::setupUi() {
     };
     action(edit, "Annuler", "ideUndo", QKeySequence::Undo, [=] { current(&QPlainTextEdit::undo); });
     action(edit, "Rétablir", "ideRedo", QKeySequence::Redo, [=] { current(&QPlainTextEdit::redo); });
+    autoIndent_ = action(edit, "Indenter automatiquement", "ideAutoIndent", QKeySequence(autoIndentShortcut), [this] {
+        if (activeEditor_) activeEditor_->autoIndent();
+    });
+    for (const auto& command : symbolCommands)
+        action(navigation_, command.text, command.id, QKeySequence(command.shortcut), [this, command] {
+            if (activeEditor_) activeEditor_->navigateSymbol(command.action);
+        });
+    switchSourceHeader_ = action(navigation_, "Basculer entre source et en-tête", "ideSwitchSourceHeader", QKeySequence(counterpartShortcut), [this] {
+        if (auto* source = sourceForWidget(activeEditor_)) requestCounterpart(*source);
+    });
+    navigation_->addSeparator();
+    action(navigation_, "Replier ou déplier le bloc", "ideToggleFold", QKeySequence(foldingShortcut), [this] {
+        if (activeEditor_) activeEditor_->toggleCurrentFold();
+    });
+    action(navigation_, "Tout déplier", "ideExpandAllFolds", {}, [this] {
+        if (activeEditor_) activeEditor_->expandAllFolds();
+    });
     action(edit, "Commenter / décommenter", "ideToggleComment", {}, [this] {
         if (activeEditor_) activeEditor_->toggleLineComment();
     })->setToolTip("Ctrl+/ ou Ctrl+Maj+C");
@@ -432,7 +487,7 @@ void IdeWindow::setupUi() {
     auto* welcome = new QWidget;
     auto* welcomeLayout = new QVBoxLayout(welcome);
     welcomeLayout->setContentsMargins(32, 38, 32, 30);
-    auto* heading = new QLabel("Programmer une Pico en C");
+    auto* heading = new QLabel("Programmer une Pico en C ou C++");
     heading->setObjectName("sectionTitle");
     auto* intro = new QLabel("Ouvre un dossier contenant CMakeLists.txt ou crée un projet à partir d'un exemple.");
     intro->setWordWrap(true);
@@ -529,6 +584,17 @@ void IdeWindow::setupUi() {
     });
     bottom_->addTab(output_, "Compilation");
     bottom_->addTab(problems_, "Problèmes");
+    symbolResults_ = new QTreeWidget;
+    symbolResults_->setObjectName("ideSymbolResults");
+    symbolResults_->setRootIsDecorated(false);
+    symbolResults_->setAlternatingRowColors(true);
+    symbolResults_->setHeaderLabels({"Fichier", "Ligne", "Symbole / contexte"});
+    symbolResults_->setColumnWidth(0, 315);
+    connect(symbolResults_, &QTreeWidget::itemActivated, this, [this](QTreeWidgetItem* item) {
+        openLocation({item->data(0, Qt::UserRole).toString(), {}, item->data(1, Qt::UserRole).toInt(),
+                      item->data(2, Qt::UserRole).toInt()});
+    });
+    bottom_->addTab(symbolResults_, "Navigation");
     rootPane->addWidget(bottom_);
     rootPane->setStretchFactor(0, 1); rootPane->setSizes({595, 185});
     setCentralWidget(rootPane);
@@ -674,15 +740,19 @@ void IdeWindow::resetProject() {
     textTools_->setEditor(nullptr);
     textTools_->setProject({});
     for (const auto& source : sources_) {
-        language_.close(source->path);
+        serviceFor(source->language).close(source->path);
         removeEditorView(*source);
         delete source->editor;
     }
     sources_.clear();
     syncEditorGroups();
     language_.start({}, {});
+    rustLanguage_.start({}, {});
+    symbolResults_->clear();
+    bottom_->setTabText(bottom_->indexOf(symbolResults_), "Navigation");
     analysisStatus_->clear();
     languageContext_.clear();
+    rustContext_.clear();
     emulationTemplate_ = false;
     root_.clear();
     settingsKey_.clear();
@@ -690,7 +760,7 @@ void IdeWindow::resetProject() {
     buildProblems_.clear();
     projectLabel_->setText("Projet");
     projectLabel_->setToolTip({});
-    setWindowTitle("PicoDebugger — IDE C");
+    setWindowTitle("PicoDebugger — IDE");
     tree_->setRootIndex({});
     tree_->setEnabled(false);
     const QSignalBlocker blocked(target_);
@@ -806,6 +876,7 @@ bool IdeWindow::openSource(const QString& path, bool focus, bool activate, bool 
     editor->setReadOnly(external);
     auto source = std::unique_ptr<Source>(new Source);
     source->path = canonical;
+    source->language = language;
     source->diskText = contents;
     source->editor = editor;
     source->sync = new QTimer(editor);
@@ -815,7 +886,7 @@ bool IdeWindow::openSource(const QString& path, bool focus, bool activate, bool 
     editor->setPlainText(projectText(contents));
     editor->document()->setModified(false);
     connect(source->sync, &QTimer::timeout, editor, [this, handle] {
-        language_.change(handle->path, handle->editor->toPlainText());
+        serviceFor(handle->language).change(handle->path, handle->editor->sourceText(), true);
     });
     connect(editor, &QPlainTextEdit::textChanged, editor, [this, handle] {
         handle->sync->start();
@@ -839,10 +910,15 @@ bool IdeWindow::openSource(const QString& path, bool focus, bool activate, bool 
     editor->focused = [this, editor] { activateEditor(editor); };
     if (!language.id.isEmpty()) {
         editor->completionRequested = [this, handle] { requestCompletion(*handle); };
-        editor->definitionRequested = [this, handle](int line, int column) { requestDefinition(*handle, line, column); };
+        editor->symbolRequested = [this, handle](SymbolAction action, int line, int column) {
+            requestSymbol(*handle, action, line, column);
+        };
     }
-    language_.open(canonical, language, editor->toPlainText());
+    if (language.server == ServerKind::Clangd)
+        editor->counterpartRequested = [this, handle] { requestCounterpart(*handle); };
     sources_.push_back(std::move(source));
+    if (language.server == ServerKind::RustAnalyzer) restartLanguage();
+    serviceFor(language).open(canonical, language, editor->sourceText());
     addEditorTab(*handle, *activeGroup_);
     highlightDebugLines(*handle);
     if (activate) {
@@ -906,6 +982,7 @@ void IdeWindow::activateEditor(CodeEditor* editor, bool focus) {
     }
     if (activeEditor_ != editor) {
         activeEditor_ = editor;
+        updateLanguageStatus();
         textTools_->setEditor(editor);
         refreshActions();
         selectSource(false);
@@ -947,6 +1024,21 @@ void IdeWindow::detachEditor(Source& source) {
     });
     auto* saveShortcut = new QShortcut(QKeySequence::Save, window);
     connect(saveShortcut, &QShortcut::activated, window, [this, &source] { save(source); });
+    auto* indentShortcut = new QShortcut(QKeySequence(autoIndentShortcut), window);
+    connect(indentShortcut, &QShortcut::activated, source.editor, &CodeEditor::autoIndent);
+    auto* editor = source.editor;
+    for (const auto& command : symbolCommands) {
+        auto* shortcut = new QShortcut(QKeySequence(command.shortcut), window);
+        connect(shortcut, &QShortcut::activated, editor, [editor, command] {
+            editor->navigateSymbol(command.action);
+        });
+    }
+    if (source.editor->counterpartRequested) {
+        auto* counterpart = new QShortcut(QKeySequence(counterpartShortcut), window);
+        connect(counterpart, &QShortcut::activated, window, [this, &source] { requestCounterpart(source); });
+    }
+    auto* fold = new QShortcut(QKeySequence(foldingShortcut), window);
+    connect(fold, &QShortcut::activated, source.editor, &CodeEditor::toggleCurrentFold);
     auto* searchShortcut = new QShortcut(QKeySequence::Find, window);
     connect(searchShortcut, &QShortcut::activated, window, [this, &source] {
         activateEditor(source.editor);
@@ -1043,7 +1135,7 @@ void IdeWindow::closeSource(Source& source) {
             QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
         if (response == QMessageBox::Cancel || (response == QMessageBox::Save && !save(source))) return;
     }
-    language_.close(source.path);
+    serviceFor(source.language).close(source.path);
     auto* editor = source.editor;
     removeEditorView(source);
     sources_.erase(std::remove_if(sources_.begin(), sources_.end(),
@@ -1073,8 +1165,10 @@ bool IdeWindow::save(Source& source) {
     }
     source.diskText = bytes;
     source.editor->document()->setModified(false);
-    language_.change(source.path, source.editor->toPlainText());
-    language_.save(source.path);
+    auto& service = serviceFor(source.language);
+    service.change(source.path, source.editor->sourceText(), source.sync->isActive());
+    source.sync->stop();
+    service.save(source.path);
     statusBar()->showMessage("Enregistré · " + QFileInfo(source.path).fileName(), 3500);
     return true;
 }
@@ -1127,6 +1221,7 @@ void IdeWindow::configureTools() {
         {"Compilateur ARM GCC", "ide/gcc", detected.gcc, false},
         {"Pico SDK", "ide/sdk", detected.sdk, true},
         {"clangd", "ide/clangd", detected.clangd, false},
+        {"rust-analyzer", "ide/rustAnalyzer", detected.rustAnalyzer, false},
         {"GDB ARM pour SWD", "probe/gdb", detected.gdb, false},
         {"OpenOCD pour SWD", "probe/openocd", detected.openocd, false}
     };
@@ -1180,15 +1275,33 @@ void IdeWindow::restartLanguage(bool force) {
     const bool hasDatabase = database.open(QIODevice::ReadOnly) && hash.addData(&database);
     const auto context = root_ + '\n' + buildDirectory_ + '\n' + tools_.clangd +
                          (hasDatabase ? QString::fromLatin1(hash.result().toHex()) : QString());
-    if (!force && context == languageContext_) return;
-    languageContext_ = context;
-    language_.start(clangdServer(tools_.clangd, buildDirectory_, tools_.gcc), root_);
+    if (force || context != languageContext_) {
+        languageContext_ = context;
+        language_.start(clangdServer(tools_.clangd, buildDirectory_, tools_.gcc), root_);
+    }
+    const auto rust = root_ + '\n' + tools_.rustAnalyzer;
+    const bool usesRust = std::any_of(sources_.begin(), sources_.end(), [](const std::unique_ptr<Source>& source) {
+        return source->language.server == ServerKind::RustAnalyzer;
+    });
+    if (usesRust && (force || rust != rustContext_)) {
+        rustContext_ = rust;
+        rustLanguage_.start({"rust-analyzer", tools_.rustAnalyzer, {}}, root_);
+    }
+}
+
+LanguageService& IdeWindow::serviceFor(const Language& language) {
+    return language.server == ServerKind::RustAnalyzer ? rustLanguage_ : language_;
+}
+
+void IdeWindow::updateLanguageStatus() {
+    const auto* source = sourceForWidget(activeEditor_);
+    analysisStatus_->setText(source && source->language.server == ServerKind::RustAnalyzer ? rustStatus_ : clangStatus_);
 }
 
 void IdeWindow::requestCompletion(Source& source) {
-    if (languageForFile(source.path).id.isEmpty()) return;
-    if (!language_.ready()) {
-        statusBar()->showMessage("Autocomplétion disponible avec clangd", 4000);
+    auto& service = serviceFor(source.language);
+    if (!service.ready()) {
+        statusBar()->showMessage("Le serveur de langage est indisponible.", 4000);
         return;
     }
     const auto cursor = source.editor->textCursor();
@@ -1197,7 +1310,7 @@ void IdeWindow::requestCompletion(Source& source) {
     const auto path = source.path;
     const unsigned sequence = ++source.completionSequence;
     QPointer<CodeEditor> editor(source.editor);
-    language_.complete(path, source.editor->toPlainText(), cursor.blockNumber(), cursor.positionInBlock(),
+    service.complete(path, source.editor->sourceText(), cursor.blockNumber(), cursor.positionInBlock(),
         [this, editor, path, sequence, revision, position](const QJsonArray& items) {
             const auto* source = findSource(path);
             if (editor && source && source->completionSequence == sequence && activeEditor_ == editor &&
@@ -1206,32 +1319,99 @@ void IdeWindow::requestCompletion(Source& source) {
         });
 }
 
-void IdeWindow::requestDefinition(Source& source, int line, int column) {
-    if (!language_.ready()) {
-        statusBar()->showMessage("La navigation vers les définitions utilise clangd.", 4500);
+void IdeWindow::requestSymbol(Source& source, SymbolAction action, int line, int column) {
+    auto& service = serviceFor(source.language);
+    if (!service.supports(action)) {
+        statusBar()->showMessage("Cette commande nécessite un serveur de langage qui la prend en charge.", 4500);
         return;
     }
     const auto path = source.path;
     const auto revision = source.editor->document()->revision();
-    const auto sequence = ++source.definitionSequence;
+    const auto sequence = ++source.navigationSequence;
     const QPointer<CodeEditor> editor(source.editor);
-    language_.definition(path, editor->toPlainText(), line, column,
-        [this, path, editor, revision, sequence](const QJsonArray& definitions) {
+    service.symbol(action, path, editor->sourceText(), line, column,
+        [this, path, editor, revision, sequence, action](std::vector<SymbolLocation> locations) {
             const auto* origin = findSource(path);
-            if (!editor || !origin || activeEditor_ != editor || origin->definitionSequence != sequence ||
+            if (!editor || !origin || activeEditor_ != editor || origin->navigationSequence != sequence ||
                 editor->document()->revision() != revision) return;
-            for (const auto& item : definitions) {
-                const auto result = item.toObject();
-                const bool link = result.contains("targetUri");
-                const auto destination = QUrl(result.value(link ? "targetUri" : "uri").toString()).toLocalFile();
-                const auto range = result.value(link ? "targetSelectionRange" : "range").toObject();
-                const auto start = range.value("start").toObject();
-                if (destination.isEmpty() || start.isEmpty() || !openSource(destination, true, true, true)) continue;
-                if (activeEditor_) activeEditor_->goTo(start.value("line").toInt(), start.value("character").toInt());
-                return;
+            const auto key = [](const SymbolLocation& at) { return std::tie(at.path, at.line, at.column); };
+            std::sort(locations.begin(), locations.end(), [&](const SymbolLocation& a, const SymbolLocation& b) {
+                return key(a) < key(b);
+            });
+            locations.erase(std::unique(locations.begin(), locations.end(), [&](const SymbolLocation& a, const SymbolLocation& b) {
+                return key(a) == key(b);
+            }), locations.end());
+            const bool list = action == SymbolAction::References || action == SymbolAction::IncomingCalls;
+            if (!list && locations.size() == 1 && openLocation(locations.front())) return;
+            int matches = static_cast<int>(locations.size());
+            if (list || matches) {
+                const auto title = action == SymbolAction::IncomingCalls ? "Appels entrants" :
+                    action == SymbolAction::References ? "Références" :
+                    action == SymbolAction::Declaration ? "Déclarations" : "Définitions";
+                matches = showSymbolResults(locations, title, action == SymbolAction::IncomingCalls &&
+                                            origin->language.server == ServerKind::Clangd);
             }
-            statusBar()->showMessage("Aucune définition trouvée pour ce symbole.", 4500);
+            if (!matches) statusBar()->showMessage("Aucun résultat pour ce symbole.", 4500);
         });
+}
+
+bool IdeWindow::openLocation(const SymbolLocation& location) {
+    if (!openSource(location.path, true, true, true)) return false;
+    if (activeEditor_) activeEditor_->goTo(location.line, location.column);
+    return true;
+}
+
+int IdeWindow::showSymbolResults(const std::vector<SymbolLocation>& locations, const QString& title, bool clangCalls) {
+    symbolResults_->clear();
+    QHash<QString, QStringList> sourceLines;
+    for (const auto& at : locations) {
+        const auto path = belongsToProject(at.path) ? QDir(root_).relativeFilePath(at.path) : at.path;
+        auto source = sourceLines.constFind(at.path);
+        if (source == sourceLines.cend()) {
+            QString text;
+            readSearchSource(at.path, text);
+            source = sourceLines.insert(at.path, text.split('\n'));
+        }
+        const auto line = source->value(at.line);
+        if (clangCalls && addressReference(line, at)) continue;
+        const auto preview = line.trimmed();
+        const auto context = (at.name.isEmpty() || preview.isEmpty()) ? at.name + preview : at.name + " · " + preview;
+        auto* row = new QTreeWidgetItem(symbolResults_, {path, QString("%1:%2").arg(at.line + 1).arg(at.column + 1), context});
+        row->setData(0, Qt::UserRole, at.path);
+        row->setData(1, Qt::UserRole, at.line);
+        row->setData(2, Qt::UserRole, at.column);
+        row->setToolTip(0, at.path);
+    }
+    const int count = symbolResults_->topLevelItemCount();
+    bottom_->setTabText(bottom_->indexOf(symbolResults_), QString("%1 (%2)").arg(title).arg(count));
+    bottom_->setCurrentWidget(symbolResults_);
+    return count;
+}
+
+void IdeWindow::requestCounterpart(Source& source) {
+    if (source.language.server != ServerKind::Clangd) return;
+    const auto path = source.path;
+    const auto sequence = ++source.navigationSequence;
+    const QPointer<CodeEditor> editor(source.editor);
+    const auto open = [this, path, editor, sequence](const QString& counterpart) {
+        const auto* origin = findSource(path);
+        if (!editor || !origin || activeEditor_ != editor || origin->navigationSequence != sequence) return;
+        if (!counterpart.isEmpty() && counterpart != path && openSource(counterpart, true, true, true)) return;
+        const QFileInfo original(path);
+        const QStringList extensions = isCHeader(path) ? QStringList{"cpp", "cc", "cxx", "c++", "C", "c"}
+                                                      : QStringList{"hpp", "h", "hh", "hxx", "h++"};
+        const QStringList dirs{original.absolutePath(), QDir(root_).filePath("include"), QDir(root_).filePath("src"), root_};
+        for (const auto& dir : dirs) for (const auto& suffix : extensions) {
+            const auto candidate = QDir(dir).filePath(original.completeBaseName() + "." + suffix);
+            if (QFileInfo(candidate).isFile() && openSource(candidate)) return;
+        }
+        statusBar()->showMessage("Aucun fichier source ou en-tête correspondant.", 4500);
+    };
+    if (language_.ready()) {
+        language_.change(path, source.editor->sourceText());
+        language_.switchSourceHeader(path, open);
+    }
+    else open({});
 }
 
 void IdeWindow::receiveDiagnostics(const QString& path, const QJsonArray& items) {
@@ -1251,6 +1431,19 @@ void IdeWindow::receiveDiagnostics(const QString& path, const QJsonArray& items)
         problem.endColumn = end.value("character").toInt();
         problem.severity = item.value("severity").toInt(2);
         problem.message = item.value("message").toString();
+        problem.source = item.value("source").toString();
+        const auto code = item.value("code");
+        problem.code = code.isDouble() ? QString::number(code.toInt()) : code.toString();
+        for (const auto& entry : item.value("relatedInformation").toArray()) {
+            const auto related = entry.toObject();
+            const auto location = related.value("location").toObject();
+            const auto at = location.value("range").toObject().value("start").toObject();
+            const auto file = QUrl(location.value("uri").toString()).toLocalFile();
+            const auto message = related.value("message").toString();
+            if (message.isEmpty()) continue;
+            problem.related << (file.isEmpty() ? message :
+                QString("%1:%2 · %3").arg(QDir(root_).relativeFilePath(file)).arg(at.value("line").toInt() + 1).arg(message));
+        }
         source->diagnostics.push_back(problem);
     }
     source->editor->showProblems(source->diagnostics);
@@ -1262,8 +1455,12 @@ void IdeWindow::refreshProblems() {
     const auto append = [this](const Problem& issue) {
         const auto file = QDir(root_).relativeFilePath(issue.path);
         auto* row = new QTreeWidgetItem(problems_, {level(issue.severity), file + ":" + QString::number(issue.line + 1), issue.message});
-        row->setForeground(0, issue.severity == 1 ? picoThemeColor("#ff9490") : picoThemeColor("#f1ce80"));
-        row->setToolTip(2, issue.message);
+        row->setForeground(0, picoThemeColor(issue.severity == 1 ? "#ff9490" : issue.severity == 2 ? "#f1ce80" : "#83cbde"));
+        const auto origin = (issue.source + " " + issue.code).trimmed();
+        QStringList details{issue.message};
+        if (!origin.isEmpty()) details << origin;
+        details.append(issue.related);
+        row->setToolTip(2, "<p>" + details.join('\n').toHtmlEscaped().replace("\n", "<br>") + "</p>");
         row->setData(0, Qt::UserRole, issue.path);
         row->setData(1, Qt::UserRole, issue.line);
         row->setData(2, Qt::UserRole, issue.column);
@@ -1403,6 +1600,9 @@ void IdeWindow::refreshActions() {
     board_->setEnabled(ready); target_->setEnabled(ready);
     save_->setEnabled(hasProject && activeEditor_ && !activeEditor_->isReadOnly());
     saveAll_->setEnabled(hasProject && !sources_.empty());
+    autoIndent_->setEnabled(activeEditor_ && activeEditor_->canAutoIndent());
+    navigation_->setEnabled(activeEditor_ && bool(activeEditor_->symbolRequested));
+    switchSourceHeader_->setEnabled(activeEditor_ && bool(activeEditor_->counterpartRequested));
     goToAssembly_->setEnabled(debugger_ && debugger_->isVisible() && sourceForWidget(activeEditor_));
 }
 

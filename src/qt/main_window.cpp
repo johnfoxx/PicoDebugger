@@ -182,7 +182,7 @@ MainWindow::~MainWindow() {
 
 void MainWindow::buildUi() {
     auto* file = menuBar()->addMenu("Fichier");
-    auto* ideAction = file->addAction("Ouvrir l'IDE C");
+    auto* ideAction = file->addAction("Ouvrir l'IDE");
     ideAction->setObjectName("openIdeAction");
     ideAction->setShortcut(QKeySequence("Ctrl+Shift+E"));
     connect(ideAction, &QAction::triggered, this, [this] { showIde(); });

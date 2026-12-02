@@ -1,8 +1,8 @@
-# Programmer une Pico avec l'IDE C
+# Programmer une Pico avec l'IDE C/C++
 
 L’IDE s’ouvre maximisé. Vous pouvez ensuite redimensionner sa fenêtre avec les commandes du système.
 
-Lancer `pico-debugger` ou `pico-debugger /chemin/projet` pour commencer dans l'IDE. Créer, ouvrir et compiler un projet depuis cette fenêtre. Le bouton **Débogueur** ouvre la session à la demande. Pour commencer dans le débogueur, utiliser `pico-debugger --debugger` ou passer directement un ELF. **Fichier → Ouvrir l'IDE C** ou **Ctrl+Maj+E** l'ouvrent dans l'autre sens. Les deux fenêtres peuvent rester côte à côte ou sur deux écrans. Leurs barres d'état indiquent si l'autre fenêtre est reliée ou fermée et si l'émulateur ou la carte est en cours d'exécution.
+Lancer `pico-debugger` ou `pico-debugger /chemin/projet` pour commencer dans l'IDE. Créer, ouvrir et compiler un projet depuis cette fenêtre. Le bouton **Débogueur** ouvre la session à la demande. Pour commencer dans le débogueur, utiliser `pico-debugger --debugger` ou passer directement un ELF. **Fichier → Ouvrir l'IDE** ou **Ctrl+Maj+E** l'ouvrent dans l'autre sens. Les deux fenêtres peuvent rester côte à côte ou sur deux écrans. Leurs barres d'état indiquent si l'autre fenêtre est reliée ou fermée et si l'émulateur ou la carte est en cours d'exécution.
 
 Au lancement sans projet ou ELF explicite, l’IDE rouvre le projet qui était ouvert à sa dernière fermeture. Si **Fermer le projet** a été utilisé avant de quitter l’IDE, le prochain lancement affiche l’accueil.
 
@@ -19,11 +19,34 @@ Dans l'IDE ou le débogueur, choisir **Vues → Thème → Clair** ou **Sombre**
 
 Les fichiers générés sont commentés en français. Pour suivre le démarrage autonome, partir de `CMakeLists.txt` et de `cmake/arm-none-eabi.cmake`, puis lire `startup/ram.ld`, `startup/startup.c` et `startup/memory_init.c` avant `src/main.c`. Pour voir le source commenté au milieu des instructions d'un ELF compilé avec les informations de débogage, utiliser `arm-none-eabi-objdump -d -S firmware.elf`. Les deux générateurs Python du dossier `examples/` décrivent leurs opcodes Thumb à côté des valeurs encodées.
 
-## Écrire et contrôler le C
+## Écrire et contrôler le C et le C++
 
 L'éditeur affiche les numéros de ligne, colore la syntaxe et reprend l'indentation. Il ouvre les fichiers texte UTF-8 du projet, dont les en-têtes et les scripts CMake. Les commandes **Annuler** et **Rétablir** s'appliquent à l'onglet courant.
 
-Lorsque clangd tourne, les diagnostics apparaissent pendant la saisie et **Ctrl+Espace** affiche les suggestions au curseur. Maintenir **Ctrl** au survol d’un symbole le colore et le souligne. Un clic ouvre sa définition. Les fichiers de définition en dehors du projet s’ouvrent en lecture seule. Pour résoudre les inclusions et macros du projet, configurer ou compiler au moins une fois afin que CMake produise `compile_commands.json`. Le programme déclare précisément le chemin du compilateur ARM autorisé pour l'interrogation des en-têtes système. Les modèles fournissent une configuration `.clang-tidy` avec des contrôles d'analyse statique et d'erreurs fréquentes. Les projets importés utilisent leurs propres réglages clangd et clang-tidy.
+**Tab** ajoute quatre espaces à chaque ligne touchée par la sélection. **Maj+Tab** retire un niveau d’indentation aux lignes sélectionnées ou à la ligne courante. Dans les sources et en-têtes C/C++, **Édition → Indenter automatiquement** (`Ctrl+Maj+I`) recalcule les retraits à partir des accolades et des délimiteurs. La commande s’applique à la sélection ou à tout le fichier quand le curseur est seul. Chaque opération s’annule en une fois.
+
+Clangd analyse le texte pendant la saisie, y compris les modifications en mémoire. Les erreurs et avertissements sont soulignés et signalés dans la marge. Le message principal de la ligne du curseur s’affiche à droite si la place le permet. Le survol affiche les détails, dont le code du diagnostic et les emplacements associés lorsqu’ils sont fournis. **Ctrl+Espace** affiche les suggestions.
+
+Les chemins d’inclusion sont en vert doux, les macros en ocre et les types nommés en bleu. Les directives et les déclarations usuelles sont colorées dès l’ouverture. Clangd distingue ensuite les usages de macros et de types provenant du projet et de ses en-têtes.
+
+**Compilation → Configurer CMake** produit `compile_commands.json` avant tout build pour que clangd reprenne les options du projet, ses inclusions, ses macros et sa version de C++. Les contrôles clang-tidy suivent les réglages `.clang-tidy` du projet. Les options de filtrage et les flags supplémentaires peuvent être définis dans `.clangd`. [Fonctions de clangd](https://clangd.llvm.org/features)
+
+### Naviguer et replier le code
+
+| Action dans **Navigation** | Raccourci |
+|---|---|
+| Suivre le symbole jusqu’à sa définition | **F12** ou **Ctrl+clic** |
+| Aller à la déclaration | **Ctrl+F12** |
+| Rechercher les références au symbole | **Maj+F12** |
+| Rechercher les sites d’appel de la fonction | **Ctrl+Maj+F12** |
+| Basculer entre source et en-tête C/C++ | **Alt+O** |
+| Replier ou déplier le bloc courant | **Ctrl+Maj+L** ou clic sur le chevron en marge |
+
+Les appels entrants et les références s’affichent dans un onglet sous l’éditeur. Double-cliquer sur un résultat ouvre son emplacement. Les appels disponibles dépendent de l’index de clangd. Une prise d’adresse explicite repérée dans les résultats est écartée des appels et reste visible dans les références. Les définitions et déclarations hors du projet s’ouvrent en lecture seule.
+
+Les blocs multilignes sont visibles à l’ouverture. Une fois repliés, leur chevron pointe vers la droite et indique le nombre de lignes masquées. La navigation vers une ligne masquée déplie le bloc correspondant. **Navigation → Tout déplier** réaffiche tous les blocs du fichier. Le repli fonctionne aussi sans serveur de langage.
+
+Pour un fichier `.rs` ouvert dans un projet, l’éditeur partage le repli, les diagnostics et la navigation LSP avec `rust-analyzer`. Régler son exécutable dans **Compilation → Outils du projet…** ou le placer dans le `PATH`. La compilation et le lancement continuent à utiliser le projet CMake.
 
 Le menu contextuel d’un onglet permet de le détacher ou de le déplacer vers l’autre volet pour comparer deux fichiers côte à côte. Le bouton **Rattacher l’onglet** et la fermeture de sa fenêtre le rétablissent dans son volet. Les modifications en cours suivent l’onglet. Dans les fichiers C et C++, **Ctrl+/** ou **Ctrl+Maj+C** commente ou décommente la ligne courante ou les lignes sélectionnées.
 

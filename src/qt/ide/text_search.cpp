@@ -140,7 +140,7 @@ void findDoxygen(const QString& path, const QString& text,
     const auto suffix = QFileInfo(path).suffix().toLower();
     if (isMarkdown(suffix) || suffix == "dox") {
         collect(text, 0);
-    } else if (languageForFile(path).highlight == Highlight::C) {
+    } else if (languageForFile(path).highlight != Highlight::Plain) {
         visitComments(text, cToken, [&](const QString& part, int start) {
             if (isDoxygenComment(part)) collect(part, start);
         });
@@ -189,7 +189,7 @@ void findTodo(const QString& path, const QString& text,
 
     const QFileInfo info(path);
     const auto suffix = info.suffix().toLower();
-    const bool cStyle = languageForFile(path).highlight == Highlight::C || suffix == "js" || suffix == "css";
+    const bool cStyle = languageForFile(path).highlight != Highlight::Plain || suffix == "js" || suffix == "css";
     const bool hashStyle = suffix == "cmake" || suffix == "py" || suffix == "sh" ||
                            info.fileName() == "CMakeLists.txt" || info.fileName() == "Makefile";
     if (cStyle || hashStyle) {

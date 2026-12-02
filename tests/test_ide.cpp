@@ -3,6 +3,7 @@
 #include "ide/git_panel.hpp"
 #include "ide/text_search.hpp"
 #include "main_window.hpp"
+#include "window_theme.hpp"
 #include "picodbg/elf.hpp"
 #include <QAbstractItemView>
 #include <QAction>
@@ -922,6 +923,131 @@ void verifyAssemblyWithoutDwarf(picoide::IdeWindow& ide, MainWindow& debugger,
 }
 }
 
+void verifyCppEditor(picoide::IdeWindow& ide, const QDir& project, QTabWidget& tabs) {
+    const auto implementation = project.filePath("fixture.cpp");
+    const auto declaration = project.filePath("fixture.hpp");
+    const QString cpp = QString::fromUtf8(R"fixture(template <typename T>
+class Fixture {
+    const char* text = R"tag(
+    } and {)tag";
+    void method() {
+        target();
+    }
+};
+auto ptr = &target;
+)fixture");
+    write(implementation, cpp.toUtf8());
+    write(declaration, "#pragma once\nint target();\n");
+    check(ide.openSource(implementation), "Open C++ source in the IDE");
+    auto* editor = dynamic_cast<picoide::CodeEditor*>(tabs.currentWidget());
+    check(editor, "C++ source uses the code editor");
+    QApplication::setActiveWindow(&ide);
+    editor->goTo(1, 0);
+    QApplication::processEvents();
+    check(editor->document()->findBlockByNumber(7).isVisible() &&
+          !editor->document()->firstBlock().layout()->formats().isEmpty(),
+          "C++ keywords are highlighted and blocks start expanded");
+    editor->autoIndent();
+    check(editor->sourceText() == cpp, "C++ indentation preserves the whitespace and braces of a raw string");
+    auto* gutter = get<QWidget>(*editor, "ideEditorGutter");
+    const auto y = editor->cursorRect().center().y();
+    const auto distance = [&] {
+        return editor->cursorRect(QTextCursor(editor->document()->findBlockByNumber(8))).y() -
+               editor->cursorRect(QTextCursor(editor->document()->findBlockByNumber(1))).y();
+    };
+    const auto expandedHeight = distance();
+    QMouseEvent click(QEvent::MouseButtonPress, QPointF(gutter->width() - 3, y), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(gutter, &click);
+    QApplication::processEvents();
+    check(!editor->document()->findBlockByNumber(7).isVisible() &&
+          editor->document()->findBlockByNumber(8).isVisible() &&
+          editor->gutterToolTip(gutter->width() - 3, y).contains("masquée") &&
+          editor->sourceText() == cpp && !editor->document()->isModified(),
+          "The gutter folds the complete C++ class and reports hidden lines without editing source");
+    check(distance() < expandedHeight, "Collapsed code occupies less vertical space in the editor");
+    editor->goTo(5, 8);
+    check(editor->textCursor().block().isVisible(), "Navigating into folded code reveals the target");
+    get<QAction>(ide, "ideToggleFold")->trigger();
+    check(!editor->document()->findBlockByNumber(5).isVisible() &&
+          editor->document()->findBlockByNumber(7).isVisible(),
+          "The fold command selects the enclosing method independently of the class");
+    get<QAction>(ide, "ideExpandAllFolds")->trigger();
+    check(editor->document()->findBlockByNumber(5).isVisible(), "Expand all shows the method body");
+
+    editor->goTo(5, 8);
+    auto* references = get<QTreeWidget>(ide, "ideSymbolResults");
+    get<QAction>(ide, "ideGoToDefinition")->trigger();
+    waitFor([&] { return editor->textCursor().blockNumber() == 0; }, "Follow symbol opens the definition");
+    get<QAction>(ide, "ideFindReferences")->trigger();
+    waitFor([&] { return references->topLevelItemCount() == 2; }, "C++ references include calls and other uses");
+    get<QAction>(ide, "ideFindIncomingCalls")->trigger();
+    waitFor([&] { return references->topLevelItemCount() == 1; }, "Incoming calls use the LSP call hierarchy");
+    auto* call = references->topLevelItem(0);
+    check(call->text(2).contains("Fixture::method") && call->text(1) == "6:9",
+          "Call results display the caller and the actual call site");
+    references->itemActivated(call, 0);
+    check(editor->textCursor().blockNumber() == 5, "Activating a call result navigates to its location");
+    get<QAction>(ide, "ideGoToDeclaration")->trigger();
+    waitFor([&] { return tabs.currentWidget() != editor; }, "Declaration opens a different file");
+    auto* header = dynamic_cast<picoide::CodeEditor*>(tabs.currentWidget());
+    check(header && header->textCursor().blockNumber() == 1 && header->toPlainText().contains("int target"),
+          "LocationLink selects the declared symbol in the header");
+    get<QAction>(ide, "ideSwitchSourceHeader")->trigger();
+    waitFor([&] { return tabs.currentWidget() == editor; }, "The counterpart command switches back to the source");
+
+    const int firstColorLine = editor->document()->lastBlock().blockNumber() + 1;
+    editor->appendPlainText("#include <hardware/timer.h>\n#include \"fixture.hpp\"\n#define LOCAL_FLAG 7\n"
+                            "using Alias = ForeignType;\nForeignType make_value(int value = HEADER_FLAG);\n"
+                            "const char* text = \"ForeignType HEADER_FLAG\";");
+    const auto colorAt = [&](int line, const QString& word) {
+        const auto block = editor->document()->findBlockByNumber(firstColorLine + line);
+        const int offset = block.text().indexOf(word);
+        if (offset < 0 || !block.layout()) return QColor();
+        for (const auto& range : block.layout()->formats())
+            if (range.start <= offset && range.start + range.length >= offset + word.size()) return range.format.foreground().color();
+        return QColor();
+    };
+    waitFor([&] { return colorAt(4, "ForeignType") == picoThemeColor("#a8c7ff") &&
+                         colorAt(4, "HEADER_FLAG") == picoThemeColor("#d4b989"); },
+            "Semantic types and macros are colored in unsaved source");
+    check(colorAt(0, "<hardware/timer.h>") == picoThemeColor("#9ac5b2") &&
+          colorAt(1, "\"fixture.hpp\"") == picoThemeColor("#9ac5b2") &&
+          colorAt(2, "LOCAL_FLAG") == picoThemeColor("#d4b989") &&
+          colorAt(3, "Alias") == picoThemeColor("#a8c7ff") &&
+          colorAt(4, "int") == picoThemeColor("#d5adf4") &&
+          colorAt(5, "ForeignType") == picoThemeColor("#add7a2"),
+          "Lexical colors cover headers and declarations without overriding built-in types or literals");
+    const auto darkType = colorAt(4, "ForeignType");
+    get<QAction>(ide, "picoThemeLight")->trigger();
+    check(colorAt(4, "ForeignType") == picoThemeColor("#a8c7ff") && colorAt(4, "ForeignType") != darkType,
+          "Semantic colors follow the light theme");
+    get<QAction>(ide, "picoThemeDark")->trigger();
+    editor->undo();
+
+    editor->appendPlainText("// PICO_CPP_WARNING\n// PICO_CPP_HINT");
+    auto* problems = get<QTreeWidget>(ide, "ideProblems");
+    waitFor([&] { return problems->topLevelItemCount() == 2; }, "The C++ server reports warnings and hints before build");
+    const auto decorations = editor->extraSelections();
+    check(std::any_of(decorations.cbegin(), decorations.cend(), [](const QTextEdit::ExtraSelection& item) {
+              return item.cursor.selectedText() == "PICO_CPP_WARNING" && item.format.underlineStyle() == QTextCharFormat::WaveUnderline;
+          }) && std::any_of(decorations.cbegin(), decorations.cend(), [](const QTextEdit::ExtraSelection& item) {
+              return item.cursor.selectedText() == "PICO_CPP_HINT" && item.format.underlineStyle() == QTextCharFormat::DotLine;
+          }), "Warnings and hints have distinct decorations in the editor");
+    editor->undo();
+    check(problems->topLevelItemCount() == 0, "Editing clears expired diagnostics");
+
+    const auto rust = project.filePath("fixture.rs");
+    write(rust, "fn demo() {}\n");
+    check(ide.openSource(rust), "Open a Rust document in the shared code editor");
+    auto* rustEditor = dynamic_cast<picoide::CodeEditor*>(tabs.currentWidget());
+    check(rustEditor, "Rust uses the same code editor");
+    rustEditor->appendPlainText("// PICO_RUST_WARNING");
+    waitFor([&] { return get<QLabel>(ide, "ideAnalysisStatus")->text() == "rust-analyzer prêt" &&
+                         problems->topLevelItemCount() == 1; }, "The configured Rust server receives the Rust language ID");
+    check(!get<QAction>(ide, "ideSwitchSourceHeader")->isEnabled(), "Rust has no C++ counterpart command");
+    rustEditor->undo();
+}
+
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     QApplication::setOrganizationName("PicoDebuggerTests");
@@ -935,6 +1061,7 @@ int main(int argc, char** argv) {
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, temp.path());
         QSettings().setValue("ide/clangd", QString::fromLocal8Bit(argv[1]));
+        QSettings().setValue("ide/rustAnalyzer", QString::fromLocal8Bit(argv[1]));
         check(QDir(temp.path()).mkdir("ide-first"), "IDE-first project fixture");
         const auto standaloneRoot = temp.filePath("ide-first");
         write(QDir(standaloneRoot).filePath("CMakeLists.txt"),
@@ -995,6 +1122,45 @@ int main(int argc, char** argv) {
         auto* editor = dynamic_cast<picoide::CodeEditor*>(tabs->currentWidget());
         check(editor, "New project opens its C source in the editor");
         const QString original = editor->toPlainText();
+        const auto sendKey = [&](int key, Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+            QKeyEvent event(QEvent::KeyPress, key, modifiers);
+            QApplication::sendEvent(editor, &event);
+        };
+        editor->setPlainText("one\n  two\nthree");
+        auto blockSelection = editor->textCursor();
+        blockSelection.setPosition(10); // Beginning of the third line.
+        blockSelection.setPosition(1, QTextCursor::KeepAnchor);
+        editor->setTextCursor(blockSelection);
+        sendKey(Qt::Key_Tab);
+        check(editor->toPlainText() == "    one\n      two\nthree" && editor->textCursor().position() == 5 &&
+              editor->textCursor().anchor() == 18, "Tab indents selected lines, preserving a backwards selection and its endpoint");
+        sendKey(Qt::Key_Backtab, Qt::ShiftModifier);
+        check(editor->toPlainText() == "one\n  two\nthree" && editor->textCursor().position() == 1 &&
+              editor->textCursor().anchor() == 10, "Shift+Tab reverses the indent and keeps the selected source");
+        editor->undo();
+        check(editor->toPlainText() == "    one\n      two\nthree", "Undo restores the entire outdent in one operation");
+        editor->setPlainText("\t  one");
+        editor->goTo(0, 4);
+        sendKey(Qt::Key_Backtab, Qt::ShiftModifier);
+        check(editor->toPlainText() == "  one" && editor->textCursor().position() == 3, "Shift+Tab outdents a tab-indented current line");
+
+        const QString unindented = "void f(void) {\nif (1) {\nputs(\"}\"); // }\n/* {\n* }\n*/\n}\n}\n";
+        const QString indented = "void f(void) {\n    if (1) {\n        puts(\"}\"); // }\n        /* {\n         * }\n         */\n    }\n}\n";
+        editor->setPlainText(unindented);
+        auto* indent = get<QAction>(*ide, "ideAutoIndent");
+        check(indent->isEnabled() && indent->shortcut() == QKeySequence("Ctrl+Shift+I"), "Automatic indentation has an editing action and keyboard shortcut");
+        indent->trigger();
+        check(editor->toPlainText() == indented, "C auto-indent follows scopes without treating comments or strings as code");
+        editor->undo();
+        check(editor->toPlainText() == unindented, "Undo restores automatic indentation in one operation");
+        QApplication::setActiveWindow(ide);
+        editor->goTo(2, 0);
+        blockSelection = editor->textCursor();
+        blockSelection.movePosition(QTextCursor::NextBlock, QTextCursor::KeepAnchor);
+        editor->setTextCursor(blockSelection);
+        sendKey(Qt::Key_I, Qt::ControlModifier | Qt::ShiftModifier);
+        check(editor->toPlainText() == QString(unindented).replace("\nputs", "\n        puts") && editor->textCursor().hasSelection(),
+              "The shortcut reindents only selected lines, using the enclosing context");
         waitFor([&] { return get<QLabel>(*ide, "ideAnalysisStatus")->text().endsWith(" prêt"); },
                 "Language server is ready for Ctrl+click");
         editor->setPlainText("int PICO_IDE_DEFINITION;\nvoid probe(void) { PICO_IDE_DEFINITION = 1; }\n");
@@ -1063,6 +1229,8 @@ int main(int argc, char** argv) {
         get<QAction>(*ide, "ideSave")->trigger();
         QFile source(project.filePath("src/main.c"));
         check(source.open(QIODevice::ReadOnly) && source.readAll().contains("IDE save"), "Source edits saved to disk");
+        verifyCppEditor(*ide, project, *tabs);
+        check(ide->openSource(project.filePath("src/main.c")), "Return to the C template before compilation");
 
         auto* log = get<QPlainTextEdit>(*ide, "ideBuildOutput");
         const bool canCompileArm = !picoide::Tools::detect().gcc.isEmpty();

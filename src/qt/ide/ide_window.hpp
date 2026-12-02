@@ -12,6 +12,7 @@ class QAction;
 class QComboBox;
 class QFileSystemModel;
 class QLabel;
+class QMenu;
 class QPlainTextEdit;
 class QHideEvent;
 class QShowEvent;
@@ -52,6 +53,7 @@ protected:
 private:
     struct Source {
         QString path;
+        Language language;
         QByteArray diskText;
         CodeEditor* editor;
         QTimer* sync;
@@ -59,15 +61,17 @@ private:
         QPointer<QDialog> detached;
         std::vector<Problem> diagnostics;
         unsigned completionSequence = 0;
-        unsigned definitionSequence = 0;
+        unsigned navigationSequence = 0;
     };
     enum class Task { Configure, Build, Debug, Board };
     QPointer<MainWindow> debugger_;
     std::unique_ptr<MainWindow> ownedDebugger_;
     Tools tools_;
     LanguageService language_;
+    LanguageService rustLanguage_;
     Build build_;
     QString root_, settingsKey_, buildDirectory_, languageContext_;
+    QString clangStatus_, rustStatus_, rustContext_;
     QString startupElf_;
     bool startupDemo_ = false;
     QString buildLine_;
@@ -89,6 +93,8 @@ private:
     QTabWidget* bottom_;
     QPlainTextEdit* output_;
     QTreeWidget* problems_;
+    QTreeWidget* symbolResults_;
+    QMenu* navigation_;
     QLabel* projectLabel_;
     QLabel* analysisStatus_;
     QLabel* targetStatus_;
@@ -115,6 +121,8 @@ private:
     QAction* trash_;
     QAction* save_;
     QAction* saveAll_;
+    QAction* autoIndent_;
+    QAction* switchSourceHeader_;
     QAction* generateDocs_;
     bool hardwareReady_ = false;
     bool emulationTemplate_ = false;
@@ -165,8 +173,13 @@ private:
     bool saveAll();
     void configureTools();
     void restartLanguage(bool force = false);
+    LanguageService& serviceFor(const Language& language);
+    void updateLanguageStatus();
     void requestCompletion(Source& source);
-    void requestDefinition(Source& source, int line, int column);
+    void requestSymbol(Source& source, SymbolAction action, int line, int column);
+    void requestCounterpart(Source& source);
+    int showSymbolResults(const std::vector<SymbolLocation>& locations, const QString& title, bool clangCalls);
+    bool openLocation(const SymbolLocation& location);
     void receiveDiagnostics(const QString& path, const QJsonArray& diagnostics);
     void refreshProblems();
     void build(Task task);
